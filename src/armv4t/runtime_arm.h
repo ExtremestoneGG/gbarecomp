@@ -195,10 +195,17 @@ void runtime_call_cancel_return(uint32_t return_pc);
 // runtime_arm.cpp (file-local); these accessors are the only sanctioned
 // window. restore replaces the live stack wholesale (clamped to the
 // stack capacity). Returned pointer is valid until the next push/pop.
+uint32_t        runtime_call_stack_capacity(void);
 uint32_t        runtime_call_stack_depth(void);
 const uint32_t* runtime_call_stack_data(void);
 void            runtime_call_stack_restore(const uint32_t* entries,
-                                           uint32_t depth);
+                                            uint32_t depth);
+// The active floor protects interrupted guest call frames (normally while an
+// IRQ is running). Trusted native-mod guest calls raise it for the duration
+// of their private dispatch, then restore it exactly. It is not a general
+// purpose execution-control API.
+uint32_t        runtime_call_stack_floor(void);
+void            runtime_call_stack_set_floor(uint32_t floor);
 
 // Always-on structured execution trace. The RUNTIME_TRACE_* kind macros
 // and RuntimeTraceEntry are defined in runtime_arm_types.h. This records
@@ -259,8 +266,10 @@ uint32_t runtime_current_pc(void);
 // function's arguments and guest memory at call time. This is the general
 // substrate for host-side observation of ANY recompiled guest function across
 // ANY game (e.g. the widescreen tilemap-provenance probe reads DrawMetatileAt's
-// world-coord args). nullptr (the default) costs one not-taken branch per
-// function entry and is byte-identical to the un-hooked guest state.
+// world-coord args). The pointer remains as a legacy ABI slot; runtime clients
+// should register through FunctionObserverRegistry so multiple probes can
+// coexist. nullptr (the default) costs one not-taken branch per function entry
+// and is byte-identical to the un-hooked guest state.
 extern void (*g_runtime_fn_entry_hook)(uint32_t entry_pc);
 
 // ── Mid-function alias resume PC ───────────────────────────────────────

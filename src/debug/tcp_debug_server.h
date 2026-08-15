@@ -40,6 +40,7 @@ public:
     // host runs one PPU frame and updates its own counters; returns
     // false if the run terminated abnormally (e.g. NotImplemented).
     using StepFn = std::function<bool()>;
+    using BatchStepFn = std::function<std::uint64_t(std::uint64_t)>;
     using RuntimeTraceCopyFn =
         std::function<uint32_t(RuntimeTraceEntry*, uint32_t)>;
     // Save-state hooks. The host wires these to debug::save_state /
@@ -52,6 +53,8 @@ public:
     // file in the shared GFP1 format. Returns the number of records written.
     // Wired to runtime_fp_save_file (recomp) / the interp oracle's mirror.
     using FpSaveFn = std::function<uint32_t(const std::string& path)>;
+    using RunSeedSetFn = std::function<bool(std::uint32_t)>;
+    using RunSeedGetFn = std::function<std::uint32_t()>;
 
     struct Context {
         armv4t::CPUState* cpu = nullptr;
@@ -59,10 +62,16 @@ public:
         gba::GbaBus*      bus = nullptr;   // owns the regions
         gba::GbaPpu*      ppu = nullptr;
         StepFn            step;       // advances one PPU frame
+        BatchStepFn       run_frames; // advances N frames in one worker wake
         StepFn            step_inst;  // advances one CPU instruction
         SnapshotFn        savestate_save;  // write full machine state
         SnapshotFn        savestate_load;  // restore full machine state
         FpSaveFn          fp_save;          // dump fingerprint ring to a file
+        // Hash-gated runners may expose one audited PRNG state word so a
+        // lockstep multi-instance host can make each screen an independent
+        // encounter. These callbacks are absent for unaudited games.
+        RunSeedSetFn      run_seed_set;
+        RunSeedGetFn      run_seed_get;
         RuntimeTraceCopyFn runtime_trace_copy;
         // Mirror of the host's counters so `counters` queries can
         // report them. Host updates these between commands.

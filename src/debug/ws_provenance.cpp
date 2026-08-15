@@ -6,7 +6,8 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "runtime_arm.h"            // g_cpu, g_runtime_fn_entry_hook
+#include "runtime_arm.h"            // g_cpu
+#include "function_observer_registry.h"
 #include "runtime_bus_bridge.h"     // gbarecomp::active_bus()
 #include "gba_bus.h"                // GbaBus::iwram_ptr(), io()
 #include "gba_io.h"                 // GbaIo::raw()
@@ -56,8 +57,8 @@ uint32_t rd32(const uint8_t* p, uint32_t off, uint32_t size) {
 
 }  // namespace
 
-// Function-entry hook (assigned to g_runtime_fn_entry_hook). Fires on EVERY
-// recompiled function entry, so the non-target path must be a single compare.
+// Function-entry observer. Fires on EVERY recompiled function entry, so the
+// non-target path must be a single compare.
 extern "C" void ws_prov_fn_entry_hook(uint32_t pc) {
     if (pc != g_dm_pc) return;
     // AAPCS at entry: R1 = u16 offset (tile index into the 32x32 ring),
@@ -86,7 +87,11 @@ void ws_provenance_init_from_env() {
     g_gmain_addr = parse_hex_env("GBARECOMP_WS_PROBE_GMAIN");
     g_cb2_overworld = parse_hex_env("GBARECOMP_WS_PROBE_CB2_OVERWORLD") & ~1u;
     std::memset(g_owner, 0, sizeof(g_owner));
-    g_runtime_fn_entry_hook = &ws_prov_fn_entry_hook;
+    if (!register_legacy_function_entry_probe(&ws_prov_fn_entry_hook)) {
+        std::fprintf(stderr,
+            "[ws-probe] NOT armed: function observer registry is full\n");
+        return;
+    }
     g_armed = true;
     std::fprintf(stderr,
         "[ws-probe] armed: DrawMetatileAt=0x%08X fieldcamera=0x%08X "

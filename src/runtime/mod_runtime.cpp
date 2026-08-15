@@ -1,4 +1,5 @@
 #include "mod_runtime.h"
+#include "native_mod_hooks.h"
 
 #include "../gba/crc32.h"
 #include "../gba/sha1.h"
@@ -111,6 +112,7 @@ struct ResolvedPlugin {
     std::string id;
     std::string package_id;
     std::string feature_id;
+    fs::path package_root;
     GBAModActivationCallback callback = nullptr;
 };
 
@@ -150,6 +152,24 @@ struct Runtime {
 Runtime& state() {
     static Runtime value;
     return value;
+}
+
+fs::path& activation_asset_root() {
+    static thread_local fs::path value;
+    return value;
+}
+
+bool safe_relative_asset_path(const fs::path& path) {
+    if (path.empty() || path.is_absolute() || path.has_root_name() ||
+        path.has_root_directory()) {
+        return false;
+    }
+    const fs::path normalized = path.lexically_normal();
+    if (normalized.empty() || normalized == ".") return false;
+    for (const fs::path& component : normalized) {
+        if (component == "..") return false;
+    }
+    return true;
 }
 
 void set_error(std::string* out, const std::string& value) {
@@ -619,6 +639,7 @@ Validation validate(Runtime& runtime) {
                 }
                 ResolvedPlugin candidate{
                     plugin_id, package->id, feature.id,
+                    package->root,
                     registered->second.activation
                 };
                 const auto prior = claimed.find(plugin_id);
@@ -1752,11 +1773,40 @@ bool mod_runtime_commit(const fs::path& rom_path, std::string* error) {
 void mod_runtime_activate_plugins() {
     Runtime& runtime = state();
     if (!runtime.initialized) return;
+    // Activation may be repeated in-process after the user changes the staged
+    // feature plan. Drop only callbacks owned by the previous native-mod plan;
+    // independent debug observers remain registered.
+    reset_native_mod_hooks();
     runtime.adaptive_view_enabled = false;
     for (GBAModActivationCallback callback : reset_callbacks())
         if (callback) callback();
-    for (const ResolvedPlugin& plugin : runtime.committed.plugins)
-        if (plugin.callback) plugin.callback();
+    for (const ResolvedPlugin& plugin : runtime.committed.plugins) {
+        if (!plugin.callback) continue;
+        activation_asset_root() = plugin.package_root;
+        plugin.callback();
+        activation_asset_root().clear();
+    }
+}
+
+bool mod_runtime_resolve_activation_asset(const char* relative_path,
+                                          fs::path& output) {
+    output.clear();
+    const fs::path& root = activation_asset_root();
+    if (root.empty() || !relative_path || !relative_path[0]) return false;
+    const fs::path relative(relative_path);
+    if (!safe_relative_asset_path(relative)) return false;
+
+    std::error_code ec;
+    const fs::path root_canonical = fs::weakly_canonical(root, ec);
+    if (ec) return false;
+    const fs::path candidate =
+        fs::weakly_canonical(root_canonical / relative.lexically_normal(), ec);
+    if (ec || !fs::is_regular_file(candidate, ec) || ec) return false;
+
+    const fs::path inside = fs::relative(candidate, root_canonical, ec);
+    if (ec || !safe_relative_asset_path(inside)) return false;
+    output = candidate;
+    return true;
 }
 
 const RecompLauncherCModProvider* mod_runtime_launcher_provider() {
@@ -1787,6 +1837,21 @@ extern "C" int gba_mod_register_reset_callback(
     if (std::find(callbacks.begin(), callbacks.end(), callback) ==
         callbacks.end())
         callbacks.push_back(callback);
+    return 1;
+}
+
+extern "C" int gba_mod_resolve_activation_asset(
+    const char* relative_path, char* output_path, size_t output_path_size) {
+    if (!output_path || output_path_size == 0u) return 0;
+    output_path[0] = '\0';
+    fs::path resolved;
+    if (!gbarecomp::mod_runtime_resolve_activation_asset(relative_path,
+                                                         resolved)) {
+        return 0;
+    }
+    const std::string encoded = resolved.string();
+    if (encoded.size() + 1u > output_path_size) return 0;
+    std::memcpy(output_path, encoded.c_str(), encoded.size() + 1u);
     return 1;
 }
 

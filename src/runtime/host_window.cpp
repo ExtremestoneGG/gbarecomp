@@ -10,11 +10,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "color_lut.h"
+#include "host_config.h"
+#include "host_input.h"
 #include "presentation_layout.h"
 #if defined(GBARECOMP_RUNTIME_UI)
 #include "recomp_runtime_ui.h"
@@ -23,6 +26,9 @@
 #if defined(GBARECOMP_HAVE_SDL2)
 
 #include <SDL.h>
+#if defined(_WIN32)
+#include <SDL_syswm.h>
+#endif
 
 #if defined(GBARECOMP_RUNTIME_UI)
 #include "imgui.h"
@@ -61,7 +67,9 @@ namespace {
 // in-process reset, no attract-dim, and one renderer; the launcher's GBA
 // hotkey catalog omits them to match.
 enum HostHotkey {
-    HK_FULLSCREEN = 0, HK_PAUSE, HK_TURBO,
+    HK_FULLSCREEN = 0, HK_RESET, HK_PAUSE, HK_TURBO,
+    HK_QUICK_SAVE, HK_QUICK_LOAD,
+    HK_ADD_SCREEN, HK_REMOVE_SCREEN,
     HK_WINDOW_BIGGER, HK_WINDOW_SMALLER,
     HK_VOLUME_UP, HK_VOLUME_DOWN, HK_DISPLAY_PERF,
     HK_SOLAR_BRIGHTER, HK_SOLAR_DIMMER, HK_SOLAR_LIVE,
@@ -282,7 +290,10 @@ struct Backend {
     SDL_AudioDeviceID audio_dev = 0;
     SDL_GameController* controller = nullptr;
     SDL_JoystickID      controller_id = -1;
+    std::string         controller_guid;
+    std::string         preferred_controller_guid;
     bool                controller_gyro = false;
+    GbaGamepadInput     gamepad_input;
     SDL_Sensor*         device_gyro = nullptr;
     struct TouchPoint {
         SDL_FingerID id = 0;
@@ -331,12 +342,30 @@ struct Backend {
     bool resize_driven_view = false;
     bool linear_filter = false;
     bool sharp_filter = false;
+    bool normal_vsync = true;
+    bool fast_forward_present = false;
+    bool custom_game_shell = false;
+    int custom_chrome_height = 40;
+    int custom_initial_w = 0;
+    int custom_initial_h = 0;
+#if defined(_WIN32)
+    HWND native_window = nullptr;
+    int rounded_window_w = -1;
+    int rounded_window_h = -1;
+    bool rounded_window_maximized = false;
+#endif
 
     // ---- rebindable input (see HostWindow::load_input_config) --------------
     // GBA KEYINPUT bit (0..9) per bound SDL scancode; seeded from the
     // built-in defaults, overridden by keybinds.ini [player1].
     SDL_Scancode bind_sc[10] = {};      // indexed by GBA KEYINPUT bit
+    HostInputBinding gamepad_binds[10]; // keybinds.ini [gamepad1]
     HotkeyBind   hotkeys[HK_COUNT];     // [KeyMap] bindings
+    HostInputBinding gamepad_hotkeys[HK_COUNT]; // config.ini [GamepadMap]
+    HostInputEdgeLatch gamepad_hotkey_edges;
+    std::string  config_path;          // resolved launcher/runtime config.ini
+    int          state_slot = 1;        // [Emulation] StateSlot, 1..9
+    int          fast_forward_multiplier = 4; // 0 unlimited, otherwise 1..16
     int          scale = 3;             // current integer window scale
     int          fullscreen = 0;        // 0 windowed, 1 borderless, 2 exclusive
     int          volume = 100;          // 0..100 gain on pushed samples
@@ -349,6 +378,183 @@ struct Backend {
     // MC-WS-002: always-on per-present timing/scanout ring (see above).
     PresentCadence cadence;
 };
+
+constexpr int kGameShellChromeHeight = 40;
+constexpr int kGameShellChromeButtonWidth = 46;
+constexpr int kGameShellChromeRightInset = 8;
+
+#if defined(_WIN32)
+HWND native_game_shell_window(Backend* b) {
+    if (!b || !b->window) return nullptr;
+    if (b->native_window) return b->native_window;
+    SDL_SysWMinfo info{};
+    SDL_VERSION(&info.version);
+    if (SDL_GetWindowWMInfo(b->window, &info) != SDL_TRUE) return nullptr;
+    b->native_window = info.info.win.window;
+    return b->native_window;
+}
+
+void enable_native_game_shell(Backend* b) {
+    HWND hwnd = native_game_shell_window(b);
+    if (!hwnd) return;
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    style |= WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SYSMENU;
+    style &= ~WS_CAPTION;
+    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                 SWP_FRAMECHANGED);
+}
+
+bool game_shell_is_maximized(Backend* b) {
+    HWND hwnd = native_game_shell_window(b);
+    return hwnd && IsZoomed(hwnd);
+}
+
+void apply_game_shell_rounding(Backend* b) {
+    if (!b || !b->custom_game_shell) return;
+    HWND hwnd = native_game_shell_window(b);
+    if (!hwnd) return;
+    const bool maximized = b->fullscreen || IsZoomed(hwnd);
+    if (maximized) {
+        if (!b->rounded_window_maximized) SetWindowRgn(hwnd, nullptr, TRUE);
+        b->rounded_window_w = -1;
+        b->rounded_window_h = -1;
+        b->rounded_window_maximized = true;
+        return;
+    }
+    // A window region is expressed in window coordinates, not client-area
+    // coordinates. Using GetClientRect here clips the invisible resize frame
+    // and causes the content to be cropped after resize/restore.
+    RECT bounds{};
+    if (!GetWindowRect(hwnd, &bounds)) return;
+    const int width = bounds.right - bounds.left;
+    const int height = bounds.bottom - bounds.top;
+    if (width <= 0 || height <= 0) return;
+    if (!b->rounded_window_maximized && b->rounded_window_w == width &&
+        b->rounded_window_h == height) return;
+    typedef UINT (WINAPI *GetDpiForWindowFn)(HWND);
+    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    const auto get_dpi = user32
+        ? reinterpret_cast<GetDpiForWindowFn>(
+              reinterpret_cast<void*>(GetProcAddress(user32, "GetDpiForWindow")))
+        : nullptr;
+    const UINT dpi = get_dpi ? get_dpi(hwnd) : 96;
+    const int diameter = MulDiv(16, dpi ? static_cast<int>(dpi) : 96, 96);
+    HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1,
+                                     diameter, diameter);
+    if (!region) return;
+    if (!SetWindowRgn(hwnd, region, TRUE)) {
+        DeleteObject(region);
+        return;
+    }
+    b->rounded_window_w = width;
+    b->rounded_window_h = height;
+    b->rounded_window_maximized = false;
+}
+#endif
+
+SDL_HitTestResult SDLCALL game_shell_hit_test(SDL_Window*,
+                                              const SDL_Point* point,
+                                              void* opaque) {
+    const auto* b = static_cast<const Backend*>(opaque);
+    if (!b || !b->window || b->fullscreen || !point)
+        return SDL_HITTEST_NORMAL;
+#if defined(_WIN32)
+    if (game_shell_is_maximized(const_cast<Backend*>(b)))
+        return SDL_HITTEST_NORMAL;
+#endif
+    int width = 0;
+    int height = 0;
+    SDL_GetWindowSize(b->window, &width, &height);
+    constexpr int edge = 7;
+    const bool left = point->x < edge;
+    const bool right = point->x >= width - edge;
+    const bool top = point->y < edge;
+    const bool bottom = point->y >= height - edge;
+    if (top && left) return SDL_HITTEST_RESIZE_TOPLEFT;
+    if (top && right) return SDL_HITTEST_RESIZE_TOPRIGHT;
+    if (bottom && left) return SDL_HITTEST_RESIZE_BOTTOMLEFT;
+    if (bottom && right) return SDL_HITTEST_RESIZE_BOTTOMRIGHT;
+    if (left) return SDL_HITTEST_RESIZE_LEFT;
+    if (right) return SDL_HITTEST_RESIZE_RIGHT;
+    if (top) return SDL_HITTEST_RESIZE_TOP;
+    if (bottom) return SDL_HITTEST_RESIZE_BOTTOM;
+
+    const int controls_left = width - kGameShellChromeRightInset -
+                              kGameShellChromeButtonWidth * 3;
+    if (point->y < b->custom_chrome_height && point->x < controls_left)
+        return SDL_HITTEST_DRAGGABLE;
+    return SDL_HITTEST_NORMAL;
+}
+
+void draw_rounded_shell_outline(SDL_Renderer* renderer, int width, int height,
+                                int inset) {
+    if (!renderer || width <= inset * 2 + 16 || height <= inset * 2 + 16)
+        return;
+    constexpr int radius = 8;
+    constexpr int segments = 5;
+    constexpr double pi = 3.14159265358979323846;
+    const int left = inset;
+    const int top = inset;
+    const int right = width - 1 - inset;
+    const int bottom = height - 1 - inset;
+    std::vector<SDL_Point> points;
+    points.reserve(segments * 4 + 5);
+    auto append_arc = [&](int cx, int cy, double start) {
+        for (int i = 0; i <= segments; ++i) {
+            const double angle = start + (pi * 0.5 * i) / segments;
+            points.push_back({
+                cx + static_cast<int>(std::lround(std::cos(angle) * radius)),
+                cy + static_cast<int>(std::lround(std::sin(angle) * radius))});
+        }
+    };
+    append_arc(right - radius, top + radius, -pi * 0.5);
+    append_arc(right - radius, bottom - radius, 0.0);
+    append_arc(left + radius, bottom - radius, pi * 0.5);
+    append_arc(left + radius, top + radius, pi);
+    points.push_back(points.front());
+    SDL_RenderDrawLines(renderer, points.data(), static_cast<int>(points.size()));
+}
+
+void draw_game_shell_chrome(Backend* b, int width, int height) {
+    if (!b || !b->custom_game_shell || b->fullscreen ||
+        width <= 0 || height <= 0) return;
+    const int h = b->custom_chrome_height;
+    SDL_SetRenderDrawBlendMode(b->renderer, SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(b->renderer, 2, 18, 15, 255);
+    SDL_Rect bar{0, 0, width, h};
+    SDL_RenderFillRect(b->renderer, &bar);
+    SDL_SetRenderDrawColor(b->renderer, 17, 74, 61, 255);
+    SDL_RenderDrawLine(b->renderer, 0, h - 1, width, h - 1);
+
+    const int right = width - kGameShellChromeRightInset;
+    const int cy = h / 2;
+    const int stroke = 5;
+    SDL_SetRenderDrawColor(b->renderer, 198, 220, 214, 255);
+    // Minimize.
+    int cx = right - kGameShellChromeButtonWidth * 3 +
+             kGameShellChromeButtonWidth / 2;
+    SDL_RenderDrawLine(b->renderer, cx - stroke, cy + 3,
+                      cx + stroke, cy + 3);
+    // Maximize/restore. A single clean outline is intentionally used for both
+    // states so the chrome never becomes visually heavier than the game.
+    cx += kGameShellChromeButtonWidth;
+    SDL_Rect square{cx - stroke, cy - stroke, stroke * 2, stroke * 2};
+    SDL_RenderDrawRect(b->renderer, &square);
+    // Close.
+    cx += kGameShellChromeButtonWidth;
+    SDL_RenderDrawLine(b->renderer, cx - stroke, cy - stroke,
+                      cx + stroke, cy + stroke);
+    SDL_RenderDrawLine(b->renderer, cx + stroke, cy - stroke,
+                       cx - stroke, cy + stroke);
+
+    // Only the contour of the entire window is slightly heavier. Internal
+    // dividers, cards and controls intentionally retain their current weight.
+    SDL_SetRenderDrawColor(b->renderer, 10, 130, 85, 255);
+    draw_rounded_shell_outline(b->renderer, width, height, 1);
+    draw_rounded_shell_outline(b->renderer, width, height, 2);
+}
 
 void destroy_sharp_texture(Backend* b) {
     if (!b) return;
@@ -409,7 +615,12 @@ bool ensure_sharp_texture(Backend* b, int factor) {
 }
 
 void close_game_controller(Backend* b) {
-    if (!b || !b->controller) return;
+    if (!b) return;
+    // Release a latched analog direction even if SDL reports detachment before
+    // the removal event reaches pump().  The next controller starts neutral.
+    b->gamepad_input.reset();
+    b->gamepad_hotkey_edges.reset();
+    if (!b->controller) return;
 #if SDL_VERSION_ATLEAST(2, 0, 14)
     if (b->controller_gyro)
         SDL_GameControllerSetSensorEnabled(
@@ -418,7 +629,22 @@ void close_game_controller(Backend* b) {
     SDL_GameControllerClose(b->controller);
     b->controller = nullptr;
     b->controller_id = -1;
+    b->controller_guid.clear();
     b->controller_gyro = false;
+}
+
+std::string game_controller_guid(int device_index) {
+    if (device_index < 0 || !SDL_IsGameController(device_index)) return {};
+    char text[33] = {};
+    SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(device_index), text,
+                              static_cast<int>(sizeof(text)));
+    return text;
+}
+
+bool controller_guid_matches(const std::string& lhs,
+                             const std::string& rhs) {
+    return !lhs.empty() && !rhs.empty() &&
+           SDL_strcasecmp(lhs.c_str(), rhs.c_str()) == 0;
 }
 
 bool open_game_controller(Backend* b, int device_index) {
@@ -431,6 +657,7 @@ bool open_game_controller(Backend* b, int device_index) {
     b->controller = controller;
     SDL_Joystick* joystick = SDL_GameControllerGetJoystick(controller);
     b->controller_id = joystick ? SDL_JoystickInstanceID(joystick) : -1;
+    b->controller_guid = game_controller_guid(device_index);
 #if SDL_VERSION_ATLEAST(2, 0, 14)
     if (SDL_GameControllerHasSensor(controller, SDL_SENSOR_GYRO) &&
         SDL_GameControllerSetSensorEnabled(
@@ -439,20 +666,46 @@ bool open_game_controller(Backend* b, int device_index) {
     }
 #endif
     std::fprintf(stderr,
-                 "host_window: controller=%s id=%d gyro=%s\n",
+                 "host_window: controller=%s id=%d guid=%s gyro=%s\n",
                  SDL_GameControllerName(controller)
                      ? SDL_GameControllerName(controller) : "unknown",
                  static_cast<int>(b->controller_id),
+                 b->controller_guid.empty() ? "unknown"
+                                            : b->controller_guid.c_str(),
                  b->controller_gyro ? "enabled" : "unavailable");
     std::fflush(stderr);
     return true;
 }
 
-void open_first_game_controller(Backend* b) {
-    if (!b || b->controller) return;
+int configured_game_controller_index(const Backend* b) {
+    if (!b) return -1;
+    int fallback = -1;
     for (int i = 0; i < SDL_NumJoysticks(); ++i) {
-        if (open_game_controller(b, i)) return;
+        if (!SDL_IsGameController(i)) continue;
+        if (fallback < 0) fallback = i;
+        if (controller_guid_matches(game_controller_guid(i),
+                                    b->preferred_controller_guid))
+            return i;
     }
+    return fallback;
+}
+
+void select_configured_game_controller(Backend* b) {
+    if (!b) return;
+    const int desired_index = configured_game_controller_index(b);
+    if (desired_index < 0) {
+        close_game_controller(b);
+        return;
+    }
+
+    const SDL_JoystickID desired_id =
+        SDL_JoystickGetDeviceInstanceID(desired_index);
+    if (b->controller && desired_id >= 0 &&
+        desired_id == b->controller_id)
+        return;
+
+    close_game_controller(b);
+    open_game_controller(b, desired_index);
 }
 
 void open_device_gyro(Backend* b) {
@@ -628,6 +881,24 @@ const SDL_Scancode kDefaultBinds[10] = {
     SDL_SCANCODE_C,       // L
 };
 
+constexpr int kMaxConfiguredFastForwardMultiplier = 16;
+
+// Same SDL standard layout the pre-rebind runtime used. Direction buttons are
+// supplemented by the existing left-stick hysteresis policy below, so both
+// D-pad and stick remain usable before the player changes anything.
+constexpr HostInputBinding kDefaultGamepadBinds[10] = {
+    {HostInputBindingKind::Button, 0},   // A
+    {HostInputBindingKind::Button, 1},   // B
+    {HostInputBindingKind::Button, 4},   // Select / Back
+    {HostInputBindingKind::Button, 6},   // Start
+    {HostInputBindingKind::Button, 14},  // Right
+    {HostInputBindingKind::Button, 13},  // Left
+    {HostInputBindingKind::Button, 11},  // Up
+    {HostInputBindingKind::Button, 12},  // Down
+    {HostInputBindingKind::Button, 10},  // R / right shoulder
+    {HostInputBindingKind::Button, 9},   // L / left shoulder
+};
+
 // keybinds.ini [player1] key name -> GBA KEYINPUT bit. x/y/l2/r2/l3/r3 from
 // the generic 16-slot format are ignored (no GBA equivalent).
 const struct { const char* name; int bit; } kBindKeys[] = {
@@ -639,13 +910,15 @@ const struct { const char* name; int bit; } kBindKeys[] = {
 // config.ini [KeyMap] key names, in HostHotkey order, with the same defaults
 // recomp-ui's hotkey panel displays for the GBA catalog.
 const char* const kHotkeyNames[HK_COUNT] = {
-    "Fullscreen", "Pause", "Turbo",
+    "Fullscreen", "Reset", "Pause", "Turbo", "QuickSave", "QuickLoad",
+    "AddScreen", "RemoveScreen",
     "WindowBigger", "WindowSmaller",
     "VolumeUp", "VolumeDown", "DisplayPerf",
     "SolarBrighter", "SolarDimmer", "SolarLive",
 };
 const char* const kHotkeyDefaults[HK_COUNT] = {
-    "Alt+Return", "Shift+P", "Tab",
+    "Alt+Return", "Ctrl+R", "Shift+P", "Tab", "Shift+F1", "F1",
+    "F11", "F12",
     "", "",
     "", "", "F",
     "", "", "",
@@ -919,7 +1192,8 @@ bool HostWindow::is_available() { return true; }
 
 bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
                       const char* screen, bool linear_filter, bool sharp_filter,
-                      bool resize_driven_view) {
+                      bool resize_driven_view, bool custom_game_shell,
+                      int initial_window_w, int initial_window_h) {
     if (open_) return true;
     if (scale < 1) scale = 1;
     if (base_w < 1) base_w = 240;
@@ -964,6 +1238,9 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
     b->sharp_filter = sharp_filter;
     b->scale = scale;
     b->title = title ? title : "gbarecomp";
+    b->custom_game_shell = custom_game_shell;
+    b->custom_chrome_height = custom_game_shell
+        ? kGameShellChromeHeight : 0;
 #if defined(__ANDROID__)
     b->touch_controls = true;
 #else
@@ -971,15 +1248,30 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
         b->touch_controls = *touch_env && *touch_env != '0';
 #endif
     std::memcpy(b->bind_sc, kDefaultBinds, sizeof(kDefaultBinds));
+    std::copy(std::begin(kDefaultGamepadBinds),
+              std::end(kDefaultGamepadBinds), b->gamepad_binds);
     for (int h = 0; h < HK_COUNT; ++h)
         b->hotkeys[h] = parse_hotkey(kHotkeyDefaults[h]);
+    b->gamepad_hotkeys[HK_TURBO] = kDefaultTurboGamepadBinding;
     // Linear vs nearest scaling is a texture-creation-time hint.
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, linear_filter ? "linear" : "nearest");
-    const int win_w = base_w * scale;
-    const int win_h = base_h * scale;
+    int win_w = initial_window_w > 0 ? initial_window_w : base_w * scale;
+    int win_h = initial_window_h > 0 ? initial_window_h : base_h * scale;
+    if (custom_game_shell) {
+        SDL_Rect usable{};
+        if (SDL_GetDisplayUsableBounds(0, &usable) == 0) {
+            win_w = std::min(win_w, std::max(640, usable.w - 32));
+            win_h = std::min(win_h, std::max(480, usable.h - 32));
+        }
+        win_w = std::max(win_w, 640);
+        win_h = std::max(win_h, 480);
+        b->custom_initial_w = win_w;
+        b->custom_initial_h = win_h;
+    }
     Uint32 window_flags = SDL_WINDOW_SHOWN |
-        ((b->expanded_view || b->resize_driven_view)
+        ((b->expanded_view || b->resize_driven_view || custom_game_shell)
              ? static_cast<Uint32>(SDL_WINDOW_RESIZABLE) : Uint32{0});
+    if (custom_game_shell) window_flags |= SDL_WINDOW_BORDERLESS;
 #if defined(__ANDROID__)
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_BORDERLESS;
@@ -994,6 +1286,18 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
                      SDL_GetError());
         delete b;
         return false;
+    }
+    if (custom_game_shell) {
+#if defined(_WIN32)
+        enable_native_game_shell(b);
+        apply_game_shell_rounding(b);
+#endif
+        SDL_SetWindowMinimumSize(b->window, 640, 480);
+        if (SDL_SetWindowHitTest(b->window, game_shell_hit_test, b) != 0) {
+            std::fprintf(stderr,
+                         "host_window: custom hit-test unavailable: %s\n",
+                         SDL_GetError());
+        }
     }
 #if defined(__ANDROID__)
     b->fullscreen = 1;
@@ -1017,6 +1321,7 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
     const char* no_vsync_env = std::getenv("GBARECOMP_NO_VSYNC");
     const bool want_vsync =
         !(no_vsync_env && *no_vsync_env && *no_vsync_env != '0');
+    b->normal_vsync = want_vsync;
     const Uint32 renderer_flags = SDL_RENDERER_ACCELERATED |
         (want_vsync ? static_cast<Uint32>(SDL_RENDERER_PRESENTVSYNC)
                     : Uint32{0});
@@ -1044,6 +1349,8 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
     {
         SDL_RendererInfo info{};
         if (SDL_GetRendererInfo(b->renderer, &info) == 0) {
+            b->normal_vsync =
+                (info.flags & SDL_RENDERER_PRESENTVSYNC) != 0;
             std::fprintf(stderr,
                          "host_window: renderer=%s flags=0x%08x vsync=%s%s "
                          "scaler=%s\n",
@@ -1058,7 +1365,7 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
         log_display_mode(b->window, "open");
     }
     b->cadence.init();
-    if (b->expanded_view || b->resize_driven_view) {
+    if (b->expanded_view || b->resize_driven_view || b->custom_game_shell) {
         // The destination viewport is computed explicitly in present() so
         // resizing maximally fills the drawable at the selected widescreen
         // aspect. Exact multiples retain integer scale; filtering follows the
@@ -1098,7 +1405,7 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
     }
 #endif
 
-    open_first_game_controller(b);
+    select_configured_game_controller(b);
     open_device_gyro(b);
 
     // Open the audio device at 65536 Hz mono 16-bit signed. The
@@ -1410,14 +1717,24 @@ bool HostWindow::drawable_size(int* width, int* height) const {
     // live client extent first. HiDPI scaling is uniform and does not alter
     // the aspect ratio used by the policy.
     SDL_GetWindowSize(b->window, width, height);
-    if (*width > 0 && *height > 0) return true;
-    return SDL_GetRendererOutputSize(b->renderer, width, height) == 0 &&
-           *width > 0 && *height > 0;
+    if (*width > 0 && *height > 0) {
+        if (b->custom_game_shell && !b->fullscreen)
+            *height = std::max(1, *height - b->custom_chrome_height);
+        return true;
+    }
+    const bool ok = SDL_GetRendererOutputSize(b->renderer, width, height) == 0 &&
+                    *width > 0 && *height > 0;
+    if (ok && b->custom_game_shell && !b->fullscreen)
+        *height = std::max(1, *height - b->custom_chrome_height);
+    return ok;
 }
 
 void HostWindow::present(const uint8_t* rgb888) {
     if (!open_ || !impl_ || !rgb888) return;
     auto* b = static_cast<Backend*>(impl_);
+#if defined(_WIN32)
+    apply_game_shell_rounding(b);
+#endif
     // Present-time color grading (opt-in). Raw is passthrough: the raw
     // PPU frame is uploaded untouched, so verify/frame-hash are unaffected.
     if (b->color_lut && !b->color_lut->is_passthrough() &&
@@ -1426,8 +1743,10 @@ void HostWindow::present(const uint8_t* rgb888) {
         rgb888 = b->graded_fb.data();
     }
     SDL_UpdateTexture(b->texture, nullptr, rgb888, b->base_w * 3);
+    SDL_SetRenderDrawColor(b->renderer, 0, 0, 0, 255);
     SDL_RenderClear(b->renderer);
-    if (!b->expanded_view && !b->resize_driven_view) {
+    if (!b->expanded_view && !b->resize_driven_view &&
+        !b->custom_game_shell) {
         SDL_RenderCopy(b->renderer, b->texture, nullptr, nullptr);
     } else {
         int drawable_w = 0;
@@ -1443,11 +1762,15 @@ void HostWindow::present(const uint8_t* rgb888) {
                        b->renderer, &drawable_w, &drawable_h) != 0) {
             SDL_GetWindowSize(b->window, &drawable_w, &drawable_h);
         }
+        const int chrome_h = b->custom_game_shell && !b->fullscreen
+            ? b->custom_chrome_height : 0;
         const PresentationLayout layout = compute_presentation_layout(
-            drawable_w, drawable_h, b->base_w, b->base_h);
+            drawable_w, std::max(0, drawable_h - chrome_h),
+            b->base_w, b->base_h);
         if (layout.width > 0 && layout.height > 0) {
             const SDL_Rect destination = {
-                layout.x, layout.y, layout.width, layout.height};
+                layout.x, layout.y + chrome_h,
+                layout.width, layout.height};
             bool sharp_presented = false;
             const int sharp_factor = b->sharp_filter
                 ? compute_sharp_prescale_factor(
@@ -1476,6 +1799,7 @@ void HostWindow::present(const uint8_t* rgb888) {
                     b->renderer, b->texture, nullptr, &destination);
             }
         }
+        draw_game_shell_chrome(b, drawable_w, drawable_h);
     }
     render_touch_controls(b);
 #if defined(GBARECOMP_RUNTIME_UI)
@@ -1505,13 +1829,24 @@ void HostWindow::present(const uint8_t* rgb888) {
     }
 }
 
-void HostWindow::load_input_config(const char* dir) {
+void HostWindow::load_input_config(const char* dir,
+                                   const char* config_filename,
+                                   const char* keybinds_filename) {
     if (!open_ || !impl_ || !dir) return;
     auto* b = static_cast<Backend*>(impl_);
-    const std::string base = std::string(dir) + "/";
+    const auto resolve_path = [dir](const char* filename,
+                                    const char* fallback) {
+        std::filesystem::path path(
+            filename && filename[0] ? filename : fallback);
+        if (path.is_relative()) path = std::filesystem::path(dir) / path;
+        return path.lexically_normal().string();
+    };
+    const std::string keybinds_path =
+        resolve_path(keybinds_filename, "keybinds.ini");
+    b->config_path = resolve_path(config_filename, "config.ini");
 
     // keybinds.ini [player1] (recomp-ui generic format, scancode names).
-    ini_scan_section((base + "keybinds.ini").c_str(), "player1",
+    ini_scan_section(keybinds_path.c_str(), "player1",
                      [b](const char* key, const char* val) {
         for (const auto& bk : kBindKeys) {
             if (SDL_strcasecmp(key, bk.name) != 0) continue;
@@ -1521,8 +1856,23 @@ void HostWindow::load_input_config(const char* dir) {
         }
     });
 
+    // keybinds.ini [gamepad1] uses recomp-ui's controller-neutral canonical
+    // fields: button:N / axis:N:+|- / none. Invalid hand-edited fields leave
+    // the corresponding built-in mapping intact rather than silently
+    // unbinding the control.
+    ini_scan_section(keybinds_path.c_str(), "gamepad1",
+                     [b](const char* key, const char* val) {
+        for (const auto& bk : kBindKeys) {
+            if (SDL_strcasecmp(key, bk.name) != 0) continue;
+            HostInputBinding binding;
+            if (parse_host_input_binding(val, &binding))
+                b->gamepad_binds[bk.bit] = binding;
+            return;
+        }
+    });
+
     // config.ini [KeyMap] (keycode names with Ctrl+/Alt+/Shift+ prefixes).
-    ini_scan_section((base + "config.ini").c_str(), "KeyMap",
+    ini_scan_section(b->config_path.c_str(), "KeyMap",
                      [b](const char* key, const char* val) {
         for (int h = 0; h < HK_COUNT; ++h) {
             if (SDL_strcasecmp(key, kHotkeyNames[h]) != 0) continue;
@@ -1530,6 +1880,136 @@ void HostWindow::load_input_config(const char* dir) {
             return;
         }
     });
+
+    // Every GBA system action may independently bind a standard controller
+    // button or signed axis. Edge actions are latched in pump(); Turbo is the
+    // only level-triggered row and therefore naturally supports hold/release.
+    ini_scan_section(b->config_path.c_str(), "GamepadMap",
+                     [b](const char* key, const char* val) {
+        for (int h = 0; h < HK_COUNT; ++h) {
+            if (SDL_strcasecmp(key, kHotkeyNames[h]) != 0) continue;
+            HostInputBinding binding;
+            if (parse_host_input_binding(val, &binding))
+                b->gamepad_hotkeys[h] = binding;
+            return;
+        }
+    });
+
+    ini_scan_section(b->config_path.c_str(), "Emulation",
+                     [b](const char* key, const char* val) {
+        if (SDL_strcasecmp(key, "StateSlot") == 0) {
+            char* end = nullptr;
+            const long parsed = std::strtol(val, &end, 10);
+            if (end && *end == '\0' && parsed >= 1 && parsed <= 9)
+                b->state_slot = static_cast<int>(parsed);
+            return;
+        }
+        if (SDL_strcasecmp(key, "FastForwardMultiplier") == 0) {
+            if (SDL_strcasecmp(val, "Unlimited") == 0) {
+                b->fast_forward_multiplier = 0;
+                return;
+            }
+            char* end = nullptr;
+            const long parsed = std::strtol(val, &end, 10);
+            if (end && *end == '\0' && parsed >= 0 &&
+                parsed <= kMaxConfiguredFastForwardMultiplier)
+                b->fast_forward_multiplier = static_cast<int>(parsed);
+        }
+    });
+    b->gamepad_hotkey_edges.reset();
+}
+
+int HostWindow::state_slot() const {
+    if (!open_ || !impl_) return 1;
+    return static_cast<const Backend*>(impl_)->state_slot;
+}
+
+bool HostWindow::set_state_slot(int slot) {
+    if (!open_ || !impl_) return false;
+    auto* b = static_cast<Backend*>(impl_);
+    slot = std::clamp(slot, 1, 9);
+    if (slot == b->state_slot) return true;
+    std::string error;
+    if (!update_ini_value(b->config_path, "Emulation", "StateSlot",
+                          std::to_string(slot), &error)) {
+        std::fprintf(stderr,
+                     "host_window: could not persist StateSlot: %s\n",
+                     error.c_str());
+        return false;
+    }
+#if defined(_WIN32)
+    // Resource 101 belongs to the game executable. Set the native HWND icons
+    // so the Grovyle mark appears in the title bar and task switcher; generic
+    // runtime tests without that resource retain SDL's default icon.
+    SDL_SysWMinfo wm_info{};
+    SDL_VERSION(&wm_info.version);
+    if (SDL_GetWindowWMInfo(b->window, &wm_info) == SDL_TRUE) {
+        HMODULE module = GetModuleHandleW(nullptr);
+        HICON icon_big = static_cast<HICON>(LoadImageW(
+            module, MAKEINTRESOURCEW(101), IMAGE_ICON, 32, 32,
+            LR_DEFAULTCOLOR | LR_SHARED));
+        HICON icon_small = static_cast<HICON>(LoadImageW(
+            module, MAKEINTRESOURCEW(101), IMAGE_ICON, 16, 16,
+            LR_DEFAULTCOLOR | LR_SHARED));
+        if (icon_big)
+            SendMessageW(wm_info.info.win.window, WM_SETICON,
+                         ICON_BIG, reinterpret_cast<LPARAM>(icon_big));
+        if (icon_small)
+            SendMessageW(wm_info.info.win.window, WM_SETICON,
+                         ICON_SMALL, reinterpret_cast<LPARAM>(icon_small));
+    }
+#endif
+    b->state_slot = slot;
+    return true;
+}
+
+int HostWindow::fast_forward_multiplier() const {
+    if (!open_ || !impl_) return 4;
+    return static_cast<const Backend*>(impl_)->fast_forward_multiplier;
+}
+
+bool HostWindow::set_fast_forward_multiplier(int multiplier) {
+    if (!open_ || !impl_) return false;
+    auto* b = static_cast<Backend*>(impl_);
+    if (multiplier < 0) multiplier = 1;
+    if (multiplier > kMaxConfiguredFastForwardMultiplier)
+        multiplier = kMaxConfiguredFastForwardMultiplier;
+    if (multiplier == b->fast_forward_multiplier) return true;
+    const std::string value = multiplier == 0
+        ? "Unlimited" : std::to_string(multiplier);
+    std::string error;
+    if (!update_ini_value(b->config_path, "Emulation",
+                          "FastForwardMultiplier", value, &error)) {
+        std::fprintf(stderr,
+                     "host_window: could not persist FastForwardMultiplier: "
+                     "%s\n", error.c_str());
+        return false;
+    }
+    b->fast_forward_multiplier = multiplier;
+    return true;
+}
+
+bool HostWindow::request_launcher_on_next_start() {
+    if (!open_ || !impl_) return false;
+    auto* b = static_cast<Backend*>(impl_);
+    std::string error;
+    if (update_ini_value(b->config_path, "Launcher", "skip_launcher", "0",
+                         &error)) {
+        return true;
+    }
+    std::fprintf(stderr,
+                 "host_window: could not request launcher restart: %s\n",
+                 error.c_str());
+    return false;
+}
+
+void HostWindow::configure_gamepad(const char* preferred_guid,
+                                   int deadzone_percent) {
+    if (!open_ || !impl_) return;
+    auto* b = static_cast<Backend*>(impl_);
+    b->preferred_controller_guid = preferred_guid ? preferred_guid : "";
+    b->gamepad_input.set_deadzone_percent(deadzone_percent);
+    select_configured_game_controller(b);
 }
 
 void HostWindow::set_fullscreen(int mode) {
@@ -1550,6 +2030,12 @@ void HostWindow::set_fullscreen(int mode) {
                             : 0;
     if (SDL_SetWindowFullscreen(b->window, flag) == 0) {
         b->fullscreen = mode;
+#if defined(_WIN32)
+        b->rounded_window_w = -1;
+        b->rounded_window_h = -1;
+        b->rounded_window_maximized = false;
+        apply_game_shell_rounding(b);
+#endif
         // Record which panel/mode the cadence data now runs on.
         log_display_mode(b->window,
                          mode == 2 ? "fullscreen-exclusive"
@@ -1561,6 +2047,28 @@ void HostWindow::set_fullscreen(int mode) {
 int HostWindow::fullscreen() const {
     if (!open_ || !impl_) return 0;
     return static_cast<const Backend*>(impl_)->fullscreen;
+}
+
+void HostWindow::maximize() {
+    if (!open_ || !impl_) return;
+#if defined(__ANDROID__)
+    return;
+#else
+    auto* b = static_cast<Backend*>(impl_);
+    if (!b->fullscreen) {
+#if defined(_WIN32)
+        if (HWND hwnd = native_game_shell_window(b)) {
+            SetWindowRgn(hwnd, nullptr, TRUE);
+            b->rounded_window_w = -1;
+            b->rounded_window_h = -1;
+            ShowWindow(hwnd, SW_MAXIMIZE);
+            UpdateWindow(hwnd);
+            return;
+        }
+#endif
+        SDL_MaximizeWindow(b->window);
+    }
+#endif
 }
 
 void HostWindow::adjust_scale(int delta) {
@@ -1576,7 +2084,14 @@ void HostWindow::adjust_scale(int delta) {
     if (s > 8) s = 8;
     if (s == b->scale) return;
     b->scale = s;
-    SDL_SetWindowSize(b->window, b->base_w * s, b->base_h * s);
+    SDL_RestoreWindow(b->window);
+    if (b->custom_game_shell) {
+        const int width = std::max(640, b->custom_initial_w + (s - 3) * 120);
+        const int height = std::max(480, b->custom_initial_h + (s - 3) * 80);
+        SDL_SetWindowSize(b->window, width, height);
+    } else {
+        SDL_SetWindowSize(b->window, b->base_w * s, b->base_h * s);
+    }
     SDL_SetWindowPosition(b->window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 }
 
@@ -1657,6 +2172,23 @@ bool HostWindow::fps_readout() const {
     return static_cast<const Backend*>(impl_)->fps_readout;
 }
 
+void HostWindow::set_fast_forward_active(bool active) {
+    if (!open_ || !impl_) return;
+    auto* b = static_cast<Backend*>(impl_);
+    if (b->fast_forward_present == active) return;
+    b->fast_forward_present = active;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    // The independent FramePacer still controls finite 2..16x rates. This
+    // removes only the monitor refresh ceiling (otherwise 4x cannot reach its
+    // target on a 60/120/165 Hz panel).
+    if (b->renderer)
+        SDL_RenderSetVSync(b->renderer,
+                           active ? 0 : (b->normal_vsync ? 1 : 0));
+#else
+    (void)active;
+#endif
+}
+
 void HostWindow::service_events() {
     if (!open_ || !impl_) return;
     SDL_PumpEvents();
@@ -1666,6 +2198,31 @@ HostWindow::Events HostWindow::pump() {
     Events ev{};
     if (!open_) { ev.quit = true; return ev; }
     auto* b = static_cast<Backend*>(impl_);
+    ev.fast_forward_multiplier = b->fast_forward_multiplier;
+
+    // Keyboard and gamepad use the same action sink. The gamepad path calls
+    // this only for rising edges; keyboard SDL_KEYDOWN already supplies that
+    // edge and filters repeat events below.
+    auto apply_hotkey_edge = [&](int hotkey) {
+        switch (hotkey) {
+            case HK_FULLSCREEN:     ev.toggle_fullscreen = true; break;
+            case HK_RESET:          ev.reset_console = true;     break;
+            case HK_PAUSE:          ev.toggle_pause = true;      break;
+            case HK_TURBO:          /* level-triggered below */  break;
+            case HK_QUICK_SAVE:     ev.save_slot = b->state_slot; break;
+            case HK_QUICK_LOAD:     ev.load_slot = b->state_slot; break;
+            case HK_ADD_SCREEN:     ev.add_screen = true;        break;
+            case HK_REMOVE_SCREEN:  ev.remove_screen = true;     break;
+            case HK_WINDOW_BIGGER:  ev.window_bigger = true;     break;
+            case HK_WINDOW_SMALLER: ev.window_smaller = true;    break;
+            case HK_VOLUME_UP:      ev.volume_up = true;         break;
+            case HK_VOLUME_DOWN:    ev.volume_down = true;       break;
+            case HK_DISPLAY_PERF:   ev.toggle_fps = true;        break;
+            case HK_SOLAR_BRIGHTER: ev.solar_brighter = true;    break;
+            case HK_SOLAR_DIMMER:   ev.solar_dimmer = true;      break;
+            case HK_SOLAR_LIVE:     ev.solar_live = true;        break;
+        }
+    };
 
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
@@ -1679,16 +2236,61 @@ HostWindow::Events HostWindow::pump() {
         if (e.type == SDL_QUIT) {
             ev.quit = true;
         } else if (e.type == SDL_CONTROLLERDEVICEADDED) {
-            if (!b->controller) open_game_controller(b, e.cdevice.which);
+            // Re-evaluate even when a fallback is already open: if this is the
+            // preferred GUID returning, it should take ownership immediately.
+            select_configured_game_controller(b);
         } else if (e.type == SDL_CONTROLLERDEVICEREMOVED) {
             if (b->controller &&
                 e.cdevice.which == b->controller_id) {
                 close_game_controller(b);
-                open_first_game_controller(b);
+                select_configured_game_controller(b);
             }
         } else if (e.type == SDL_WINDOWEVENT &&
                    e.window.event == SDL_WINDOWEVENT_CLOSE) {
             ev.quit = true;
+        } else if (e.type == SDL_MOUSEBUTTONDOWN &&
+                   e.button.button == SDL_BUTTON_LEFT) {
+            if (b->custom_game_shell && !b->fullscreen &&
+                e.button.y < b->custom_chrome_height) {
+                int width = 0;
+                int height = 0;
+                SDL_GetWindowSize(b->window, &width, &height);
+                (void)height;
+                const int close_left = width - kGameShellChromeRightInset -
+                                       kGameShellChromeButtonWidth;
+                const int maximize_left = close_left -
+                                          kGameShellChromeButtonWidth;
+                const int minimize_left = maximize_left -
+                                          kGameShellChromeButtonWidth;
+                if (e.button.x >= close_left) {
+                    ev.quit = true;
+                } else if (e.button.x >= maximize_left) {
+#if defined(_WIN32)
+                    if (HWND hwnd = native_game_shell_window(b)) {
+                        SetWindowRgn(hwnd, nullptr, TRUE);
+                        b->rounded_window_w = -1;
+                        b->rounded_window_h = -1;
+                        b->rounded_window_maximized = false;
+                        ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE
+                                                       : SW_MAXIMIZE);
+                        UpdateWindow(hwnd);
+                    } else
+#endif
+                    {
+                    const Uint32 flags = SDL_GetWindowFlags(b->window);
+                    if (flags & SDL_WINDOW_MAXIMIZED)
+                        SDL_RestoreWindow(b->window);
+                    else
+                        SDL_MaximizeWindow(b->window);
+                    }
+                } else if (e.button.x >= minimize_left) {
+                    SDL_MinimizeWindow(b->window);
+                }
+                continue;
+            }
+            ev.mouse_left_pressed = true;
+            ev.mouse_x = e.button.x;
+            ev.mouse_y = e.button.y;
         } else if (e.type == SDL_FINGERDOWN ||
                    e.type == SDL_FINGERMOTION ||
                    e.type == SDL_FINGERUP) {
@@ -1721,37 +2323,27 @@ HostWindow::Events HostWindow::pump() {
                 if (e.type == SDL_FINGERUP) *touch = {};
             }
         } else if (e.type == SDL_KEYDOWN && e.key.repeat == 0) {
-            // Edge-triggered hotkeys (ignore key-repeat). F1..F9 are
-            // save-state slots: plain = load, Shift = save. SDL's F1..F12
-            // keycodes are contiguous, so slot = sym - F1 + 1.
+            // Rebindable system hotkeys take priority over the legacy direct
+            // F1..F9 slot shortcuts. With defaults, F1/Shift+F1 act on the
+            // configurable StateSlot; untouched F2..F9 retain direct access.
             SDL_Keycode sym = e.key.keysym.sym;
             Uint16 mods = e.key.keysym.mod;
             if (sym == SDLK_ESCAPE) {
                 ev.quit = true;
-            } else if (sym >= SDLK_F1 && sym <= SDLK_F9) {
-                int slot = static_cast<int>(sym - SDLK_F1) + 1;
-                if (mods & KMOD_SHIFT) ev.save_slot = slot;
-                else                   ev.load_slot = slot;
             } else {
-                // Rebindable system hotkeys (config.ini [KeyMap]).
+                bool matched_hotkey = false;
                 for (int h = 0; h < HK_COUNT; ++h) {
                     const HotkeyBind& hb = b->hotkeys[h];
                     if (hb.key == SDLK_UNKNOWN || hb.key != sym ||
                         !hotkey_mods_ok(hb, mods))
                         continue;
-                    switch (h) {
-                        case HK_FULLSCREEN:     ev.toggle_fullscreen = true; break;
-                        case HK_PAUSE:          ev.toggle_pause = true;      break;
-                        case HK_TURBO:          /* level-triggered below */  break;
-                        case HK_WINDOW_BIGGER:  ev.window_bigger = true;     break;
-                        case HK_WINDOW_SMALLER: ev.window_smaller = true;    break;
-                        case HK_VOLUME_UP:      ev.volume_up = true;         break;
-                        case HK_VOLUME_DOWN:    ev.volume_down = true;       break;
-                        case HK_DISPLAY_PERF:   ev.toggle_fps = true;        break;
-                        case HK_SOLAR_BRIGHTER: ev.solar_brighter = true;    break;
-                        case HK_SOLAR_DIMMER:   ev.solar_dimmer = true;      break;
-                        case HK_SOLAR_LIVE:     ev.solar_live = true;        break;
-                    }
+                    matched_hotkey = true;
+                    apply_hotkey_edge(h);
+                }
+                if (!matched_hotkey && sym >= SDLK_F1 && sym <= SDLK_F9) {
+                    const int slot = static_cast<int>(sym - SDLK_F1) + 1;
+                    if (mods & KMOD_SHIFT) ev.save_slot = slot;
+                    else                   ev.load_slot = slot;
                 }
             }
         }
@@ -1783,29 +2375,56 @@ HostWindow::Events HostWindow::pump() {
             keys &= static_cast<uint16_t>(~(1u << bit));
     }
 
-    // SDL's standard controller vocabulary maps naturally to the ten GBA
-    // inputs. Keyboard and controller are additive so either can be used at
-    // any time, including while testing motion.
+    // Snapshot the entire SDL standard controller vocabulary once. Both the
+    // ten gameplay mappings and every system hotkey consume this same pure
+    // sample, including signed stick axes and positive trigger axes.
+    HostControllerSnapshot controller_sample;
+    HostGamepadSample pad_sample;
     if (b->controller && SDL_GameControllerGetAttached(b->controller)) {
-        const struct {
-            int bit;
-            SDL_GameControllerButton button;
-        } pad_map[] = {
-            {0, SDL_CONTROLLER_BUTTON_A},
-            {1, SDL_CONTROLLER_BUTTON_B},
-            {2, SDL_CONTROLLER_BUTTON_BACK},
-            {3, SDL_CONTROLLER_BUTTON_START},
-            {4, SDL_CONTROLLER_BUTTON_DPAD_RIGHT},
-            {5, SDL_CONTROLLER_BUTTON_DPAD_LEFT},
-            {6, SDL_CONTROLLER_BUTTON_DPAD_UP},
-            {7, SDL_CONTROLLER_BUTTON_DPAD_DOWN},
-            {8, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER},
-            {9, SDL_CONTROLLER_BUTTON_LEFTSHOULDER},
-        };
-        for (const auto& binding : pad_map) {
-            if (SDL_GameControllerGetButton(b->controller, binding.button))
-                keys &= static_cast<uint16_t>(~(1u << binding.bit));
+        controller_sample.connected = true;
+        pad_sample.connected = true;
+        const int button_count = std::min<int>(
+            SDL_CONTROLLER_BUTTON_MAX,
+            static_cast<int>(kHostControllerButtonCount));
+        for (int button = 0; button < button_count; ++button) {
+            if (SDL_GameControllerGetButton(
+                    b->controller,
+                    static_cast<SDL_GameControllerButton>(button)))
+                controller_sample.pressed_buttons |=
+                    std::uint32_t{1} << button;
         }
+        const int axis_count = std::min<int>(
+            SDL_CONTROLLER_AXIS_MAX,
+            static_cast<int>(kHostControllerAxisCount));
+        for (int axis = 0; axis < axis_count; ++axis) {
+            controller_sample.axes[axis] = SDL_GameControllerGetAxis(
+                b->controller, static_cast<SDL_GameControllerAxis>(axis));
+        }
+        for (int bit = 0; bit < 10; ++bit) {
+            if (host_input_binding_active(b->gamepad_binds[bit],
+                                          controller_sample))
+                pad_sample.pressed_buttons |=
+                    static_cast<std::uint16_t>(1u << bit);
+        }
+        pad_sample.left_x = controller_sample.axes[SDL_CONTROLLER_AXIS_LEFTX];
+        pad_sample.left_y = controller_sample.axes[SDL_CONTROLLER_AXIS_LEFTY];
+    }
+    keys = merge_gba_keyinput(keys, b->gamepad_input.update(pad_sample));
+
+    // Controller system actions: all rows are edge-triggered except Turbo.
+    // The latch makes a held face button save/load exactly once and is reset
+    // when the selected controller disconnects or changes.
+    std::uint32_t active_gamepad_hotkeys = 0;
+    for (int h = 0; h < HK_COUNT; ++h) {
+        if (host_input_binding_active(b->gamepad_hotkeys[h],
+                                      controller_sample))
+            active_gamepad_hotkeys |= std::uint32_t{1} << h;
+    }
+    const std::uint32_t gamepad_hotkey_edges =
+        b->gamepad_hotkey_edges.update(active_gamepad_hotkeys);
+    for (int h = 0; h < HK_COUNT; ++h) {
+        if (gamepad_hotkey_edges & (std::uint32_t{1} << h))
+            apply_hotkey_edge(h);
     }
     if (b->touch_controls) {
         const uint16_t touch_buttons = active_touch_buttons(b);
@@ -1845,7 +2464,8 @@ HostWindow::Events HostWindow::pump() {
     }
 #endif
 
-    // Turbo is level-triggered: held = uncap the frame limiter (default Tab).
+    // Turbo is level-triggered from either device. The caller paces at the
+    // configured multiplier while held and immediately restores 1x on release.
     ev.fast_forward = false;
     {
         const HotkeyBind& hb = b->hotkeys[HK_TURBO];
@@ -1856,6 +2476,8 @@ HostWindow::Events HostWindow::pump() {
                 ev.fast_forward = true;
         }
     }
+    if (active_gamepad_hotkeys & (std::uint32_t{1} << HK_TURBO))
+        ev.fast_forward = true;
     return ev;
 }
 
@@ -1873,7 +2495,8 @@ bool HostWindow::is_available() { return false; }
 bool HostWindow::open(int /*scale*/, int /*base_w*/, int /*base_h*/,
                       const char* /*title*/, const char* /*screen*/,
                       bool /*linear_filter*/, bool /*sharp_filter*/,
-                      bool /*resize_driven_view*/) {
+                      bool /*resize_driven_view*/, bool /*custom_game_shell*/,
+                      int /*initial_window_w*/, int /*initial_window_h*/) {
     std::fprintf(stderr,
                  "host_window: built without SDL2; --window unavailable\n");
     return false;
@@ -1891,9 +2514,19 @@ bool HostWindow::drawable_size(int* /*width*/, int* /*height*/) const {
 
 void HostWindow::present(const uint8_t* /*rgb888*/) {}
 
-void HostWindow::load_input_config(const char* /*dir*/) {}
+void HostWindow::load_input_config(const char* /*dir*/,
+                                   const char* /*config_filename*/,
+                                   const char* /*keybinds_filename*/) {}
+int  HostWindow::state_slot() const { return 1; }
+bool HostWindow::set_state_slot(int /*slot*/) { return false; }
+int  HostWindow::fast_forward_multiplier() const { return 4; }
+bool HostWindow::set_fast_forward_multiplier(int /*multiplier*/) { return false; }
+bool HostWindow::request_launcher_on_next_start() { return false; }
+void HostWindow::configure_gamepad(const char* /*preferred_guid*/,
+                                   int /*deadzone_percent*/) {}
 void HostWindow::set_fullscreen(int /*mode*/) {}
 int  HostWindow::fullscreen() const { return 0; }
+void HostWindow::maximize() {}
 void HostWindow::adjust_scale(int /*delta*/) {}
 void HostWindow::set_volume(int /*pct*/) {}
 int  HostWindow::volume() const { return 100; }
@@ -1908,6 +2541,7 @@ void HostWindow::set_runtime_ui(RecompRuntimeUi* /*ui*/) {}
 #endif
 void HostWindow::set_fps_readout(bool /*on*/) {}
 bool HostWindow::fps_readout() const { return false; }
+void HostWindow::set_fast_forward_active(bool /*active*/) {}
 
 void HostWindow::push_audio_samples(const int16_t* /*samples*/,
                                     std::size_t /*count*/) {}

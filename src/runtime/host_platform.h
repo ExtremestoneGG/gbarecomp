@@ -32,6 +32,10 @@ class FramePacer {
 public:
     // GBA: 16'777'216 Hz / 280'896 cycles-per-frame = 59.7275 Hz.
     static constexpr double kGbaFrameHz = 16777216.0 / 280896.0;
+    // A bounded multiplier avoids an accidental config typo turning a normal
+    // speed option into an effectively unbounded run. `0` is the one explicit
+    // unlimited value and is persisted by the launcher as `Unlimited`.
+    static constexpr int kMaxSpeedMultiplier = 16;
 
     explicit FramePacer(double target_hz = kGbaFrameHz);
     ~FramePacer();
@@ -47,16 +51,22 @@ public:
     // (startup, save-state load) so the pacer doesn't try to catch up.
     void reset();
 
-    // Fast-forward toggle. While uncapped, wait_for_next_frame() returns
-    // immediately and the deadline tracks now.
-    void set_uncapped(bool on) { uncapped_ = on; }
-    bool uncapped() const { return uncapped_; }
+    // Fast-forward speed. 1 = native 59.7275 Hz, 2..16 = paced multiple,
+    // 0 = unlimited. A transition immediately re-origins the deadline so
+    // releasing a held trigger returns cleanly to 1x without catch-up.
+    void set_speed_multiplier(int multiplier);
+    int speed_multiplier() const { return speed_multiplier_; }
+
+    // Backward-compatible spelling for existing callers/probes.
+    void set_uncapped(bool on) { set_speed_multiplier(on ? 0 : 1); }
+    bool uncapped() const { return speed_multiplier_ == 0; }
 
 private:
     using clock = std::chrono::steady_clock;
+    std::chrono::nanoseconds base_period_{};
     std::chrono::nanoseconds period_{};
     clock::time_point next_{};
-    bool uncapped_ = false;
+    int speed_multiplier_ = 1;
     bool raised_timer_res_ = false;
     // HP-002: Windows high-resolution waitable timer (HANDLE, void* here to
     // keep windows.h out of this header). sleep_until quantizes to the 64 Hz

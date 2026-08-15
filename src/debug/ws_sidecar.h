@@ -9,7 +9,7 @@
 // maintain a HOST-SIDE EXTENDED tilemap cache (64x32 tiles = 512x256 px) per
 // field BG layer. The cache is populated WITHOUT reimplementing any guest map
 // logic:
-//   - The recompiler function-entry hook (g_runtime_fn_entry_hook) watches
+//   - The recompiler function-observer registry watches
 //     DrawMetatileAt(mapLayout, offset, world_x, world_y) and maintains an
 //     owner ring mapping each of the 1024 ring slots to its exact WORLD TILE.
 //   - Once per frame, sync the cache from the guest's own live

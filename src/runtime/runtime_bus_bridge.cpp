@@ -13,6 +13,10 @@
 #include "../gba/gba_m4a.h"
 #include "../gba/gba_ppu.h"
 
+#if defined(GBARECOMP_ENABLE_MODS)
+#include "native_mod_hooks.h"
+#endif
+
 #ifdef GBA_COSIM
 #include "../debug/cosim.h"   // cosim_on_tick() — first-divergence checkpoint hook
 #endif
@@ -875,10 +879,24 @@ std::function<bool()> g_frame_present_hook;
 // unwind (return true) so the guest's whole host call stack pops back to the
 // runner — one return only frees one frame. Cleared when a hook is (re)set.
 bool g_frame_present_quit = false;
+// One-shot full unwind requested by a host action that must run with no
+// generated C frames alive (notably quick-save/quick-load). Unlike quit this
+// is cleared by the runner after it drains the pending action, then the same
+// present-in-place hook resumes normal operation.
+bool g_frame_present_transient_unwind = false;
 
 void runtime_set_frame_present_hook(std::function<bool()> h) {
     g_frame_present_hook = std::move(h);
     g_frame_present_quit = false;
+    g_frame_present_transient_unwind = false;
+}
+
+void runtime_request_frame_unwind() {
+    g_frame_present_transient_unwind = true;
+}
+
+void runtime_clear_frame_unwind() {
+    g_frame_present_transient_unwind = false;
 }
 
 void runtime_set_host_service_hook(std::function<void()> h) {
@@ -900,6 +918,14 @@ extern "C" bool runtime_should_yield(void) {
     if (bus && g_cpu.R[15] < 0x00004000u)
         bus->latch_bios_prefetch(g_cpu.R[15], (g_cpu.cpsr & CPSR_T_BIT) != 0);
 
+#if defined(GBARECOMP_ENABLE_MODS)
+    // A trusted native-mod helper is synchronously driven from a safe
+    // post-dispatch boundary. It has installed a private return sentinel and
+    // must finish that short call before the normal VBlank/frame-yield logic
+    // can unwind any generated C frame.
+    if (gbarecomp::native_mod_guest_call_active()) return false;
+#endif
+
     // Generated direct calls can enter mutable/self-modifying code without
     // crossing runtime_dispatch. Unwind stale AOT at its per-instruction
     // prologue; the outer execution loop will re-enter this PC through the
@@ -914,7 +940,7 @@ extern "C" bool runtime_should_yield(void) {
     }
 
     // Present-in-place quit: fully unwind the guest to the runner once requested.
-    if (g_frame_present_quit) return true;
+    if (g_frame_present_quit || g_frame_present_transient_unwind) return true;
 
     bool halted = bus && bus->io().halted();
 
@@ -933,7 +959,17 @@ extern "C" bool runtime_should_yield(void) {
         const char* e = std::getenv("GBARECOMP_YIELD_ON_VBLANK");
         return !(e && e[0] == '0' && e[1] == '\0');
     }();
-    if (yield_on_vblank && g_irq_nest_depth == 0u &&
+#if defined(GBARECOMP_ENABLE_MODS)
+    // Native frame hooks are deliberately never called here: generated guest
+    // C frames are still live. Their presence only requests a full unwind; the
+    // runner dispatches them at the post-runtime_dispatch boundary.
+    const bool native_mod_frame_boundary =
+        gbarecomp::native_mod_has_frame_callbacks();
+#else
+    constexpr bool native_mod_frame_boundary = false;
+#endif
+    if ((yield_on_vblank || native_mod_frame_boundary) &&
+        g_irq_nest_depth == 0u &&
         g_runtime_vblank_starts != g_runtime_yielded_vblank_start) {
         const uint32_t mode = g_cpu.cpsr & 0x1Fu;
         if (mode == 0x10u || mode == 0x1Fu) {
@@ -946,7 +982,8 @@ extern "C" bool runtime_should_yield(void) {
             if (g_frame_present_hook) {
                 bool quit = g_frame_present_hook();
                 if (quit) g_frame_present_quit = true;  // sticky: full unwind
-                return quit;
+                return quit || g_frame_present_transient_unwind ||
+                       native_mod_frame_boundary;
             }
             return true;
         }

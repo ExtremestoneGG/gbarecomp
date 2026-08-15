@@ -265,12 +265,16 @@ add_library(gbarecomp_runtime STATIC
     src/runtime/bios_hle.cpp
     src/runtime/generated_dispatch.cpp
     src/runtime/runtime_bus_bridge.cpp
+    src/runtime/function_observer_registry.cpp
     src/runtime/arm_cpu_bridge.cpp
     src/runtime/overlay_emit.cpp
     src/runtime/overlay_loader.cpp
     src/runtime/overlay_compile.cpp
     src/runtime/host_platform.cpp
+    src/runtime/host_input.cpp
+    src/runtime/host_config.cpp
     src/runtime/host_window.cpp
+    src/runtime/multi_frame_share.cpp
     src/runtime/color_lut.cpp
     src/runtime/asset_picker.cpp
     # Production abort stubs for runtime_dispatch_miss +
@@ -282,7 +286,9 @@ add_library(gbarecomp_runtime STATIC
     # tracked empty stub; locally generated BIOS output is selected as a unit.
 )
 if(GBARECOMP_ENABLE_MODS)
-    target_sources(gbarecomp_runtime PRIVATE src/runtime/mod_runtime.cpp)
+    target_sources(gbarecomp_runtime PRIVATE
+        src/runtime/mod_runtime.cpp
+        src/runtime/native_mod_hooks.cpp)
     target_compile_definitions(gbarecomp_runtime PUBLIC
         GBARECOMP_ENABLE_MODS=1)
     # recomp-ui retains its own compile-time gate in addition to requiring a
@@ -556,11 +562,15 @@ enable_testing()
 if(GBARECOMP_ENABLE_MODS)
     add_executable(mod_runtime_tests
         tests/mod_runtime/test_main.cpp
+        tests/runtime/runtime_fn_entry_hook_stub.cpp
+        tests/runtime/native_mod_guest_call_stub.cpp
         src/runtime/mod_runtime.cpp
+        src/runtime/function_observer_registry.cpp
+        src/runtime/native_mod_hooks.cpp
         src/gba/crc32.cpp
         src/gba/sha1.cpp)
     target_include_directories(mod_runtime_tests PRIVATE
-        src/runtime src/gba)
+        src/runtime src/armv4t src/gba)
     add_test(NAME mod_runtime_tests COMMAND mod_runtime_tests)
 endif()
 
@@ -587,6 +597,58 @@ add_test(NAME codegen_shards_tests COMMAND codegen_shards_tests)
 add_executable(audio_drc_tests tests/runtime/audio_drc_test.cpp)
 target_include_directories(audio_drc_tests PRIVATE src/runtime)
 add_test(NAME audio_drc_tests COMMAND audio_drc_tests)
+
+# Host gamepad -> active-low GBA KEYINPUT conversion.  Pure logic: no SDL,
+# window, renderer, or runtime-stack dependency.
+add_executable(host_input_tests
+    tests/runtime/host_input_test.cpp
+    src/runtime/host_input.cpp)
+target_include_directories(host_input_tests PRIVATE src/runtime)
+add_test(NAME host_input_tests COMMAND host_input_tests)
+
+# Shared launcher/runtime config mutation and first-run skip policy. Pure
+# filesystem logic: no SDL, renderer, ROM, or generated-code dependency.
+add_executable(host_config_tests
+    tests/runtime/host_config_test.cpp
+    src/runtime/host_config.cpp)
+target_include_directories(host_config_tests PRIVATE src/runtime)
+add_test(NAME host_config_tests COMMAND host_config_tests)
+
+add_executable(frame_pacer_tests
+    tests/runtime/frame_pacer_test.cpp
+    src/runtime/host_platform.cpp)
+target_include_directories(frame_pacer_tests PRIVATE src/runtime)
+if(WIN32 OR MSYS)
+    target_link_libraries(frame_pacer_tests PRIVATE winmm)
+endif()
+add_test(NAME frame_pacer_tests COMMAND frame_pacer_tests)
+
+add_executable(multi_frame_share_tests
+    tests/runtime/multi_frame_share_test.cpp
+    src/runtime/multi_frame_share.cpp)
+target_include_directories(multi_frame_share_tests PRIVATE src/runtime)
+add_test(NAME multi_frame_share_tests COMMAND multi_frame_share_tests)
+
+# Allocation-free function-entry fan-out and the native-mod safe callback
+# surface. These are isolated from SDL, the GBA bus, and generated code.
+add_executable(function_observer_registry_tests
+    tests/runtime/function_observer_registry_test.cpp
+    tests/runtime/runtime_fn_entry_hook_stub.cpp
+    src/runtime/function_observer_registry.cpp)
+target_include_directories(function_observer_registry_tests PRIVATE
+    src/runtime src/armv4t)
+add_test(NAME function_observer_registry_tests
+    COMMAND function_observer_registry_tests)
+
+add_executable(native_mod_hooks_tests
+    tests/runtime/native_mod_hooks_test.cpp
+    tests/runtime/runtime_fn_entry_hook_stub.cpp
+    tests/runtime/native_mod_guest_call_stub.cpp
+    src/runtime/function_observer_registry.cpp
+    src/runtime/native_mod_hooks.cpp)
+target_include_directories(native_mod_hooks_tests PRIVATE
+    src/runtime src/armv4t)
+add_test(NAME native_mod_hooks_tests COMMAND native_mod_hooks_tests)
 
 # Self-heal proposal clustering — pure logic, links only the standalone
 # clustering TU (no runtime/bus/overlay dependencies).

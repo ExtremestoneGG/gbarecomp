@@ -124,3 +124,36 @@ authoritative over stale config, CLI, or environment values.
 The initial operation vocabulary is intentionally limited to trusted
 activation plugins. Future guarded ROM writes, asset overlays, and hooks must
 retain the same pre-boot validation and no-arbitrary-code model.
+
+### Native hook surface
+
+Trusted plugins that are compiled into the game may include
+`native_mod_hooks.h` and register a small set of engine callbacks from their
+activation function:
+
+```cpp
+#include "native_mod_hooks.h"
+
+static void observe_guest_function(uint32_t entry_pc) { /* inspect only */ }
+static void update_after_vblank(uint64_t frame) { /* safe guest-state work */ }
+static void rebuild_after_state_load() { /* rebuild host-side caches */ }
+
+static void activate_example() {
+    gbarecomp::register_native_mod_function_observer(observe_guest_function);
+    gbarecomp::register_native_mod_frame_callback(update_after_vblank);
+    gbarecomp::register_native_mod_state_loaded_callback(
+        rebuild_after_state_load);
+}
+```
+
+Function observers execute in a generated function prologue and therefore must
+be short and non-throwing. They are multiplexed by `FunctionObserverRegistry`,
+so a mod cannot replace the widescreen sidecar or another debug observer.
+Frame callbacks are invoked at VBlank only after `runtime_dispatch` has fully
+unwound; reset and state-loaded callbacks run at equivalent host-owned lifecycle
+boundaries. All callbacks run on the game thread.
+
+This API is strictly static: packages cannot provide DLLs, Lua, or other
+executable payloads. With `GBARECOMP_ENABLE_MODS=OFF`, the native callback
+source and every runtime call site are omitted; the legacy function-entry branch
+remains dormant unless an explicit debug observer is enabled.

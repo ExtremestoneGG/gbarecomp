@@ -146,6 +146,17 @@ extern "C" int g_force_interp = 0;
 
 extern "C" void runtime_force_interp_step(void) {}
 
+// runtime_dispatch() can route a force-interpreter request through this
+// whole-subtree bridge. Codegen unit tests never install that predicate, but
+// runtime_arm.cpp still references the symbol and this harness deliberately
+// does not link the production runtime implementation.
+extern "C" int runtime_bridge_interpret(uint32_t /*entry_pc*/,
+                                        bool /*entry_thumb*/,
+                                        uint32_t /*forced_stop_pc*/,
+                                        uint64_t /*max_instrs*/) {
+    return 0;
+}
+
 // ── Bus accessors used by generated test functions ─────────────────
 
 extern "C" uint8_t bus_read_u8(uint32_t addr) {

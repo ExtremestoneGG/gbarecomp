@@ -16,8 +16,9 @@ namespace gbarecomp {
 
 FramePacer::FramePacer(double target_hz) {
     if (target_hz <= 0.0) target_hz = kGbaFrameHz;
-    period_ = std::chrono::nanoseconds(
+    base_period_ = std::chrono::nanoseconds(
         static_cast<long long>(1e9 / target_hz + 0.5));
+    period_ = base_period_;
 #if defined(_WIN32)
     // Raise the scheduler timer resolution to 1 ms so sleep_until is
     // accurate enough for ~16.74 ms frame pacing.
@@ -50,8 +51,25 @@ void FramePacer::reset() {
     next_ = clock::now() + period_;
 }
 
+void FramePacer::set_speed_multiplier(int multiplier) {
+    if (multiplier < 0) multiplier = 1;
+    if (multiplier > kMaxSpeedMultiplier)
+        multiplier = kMaxSpeedMultiplier;
+    if (multiplier == speed_multiplier_) return;
+    speed_multiplier_ = multiplier;
+    if (speed_multiplier_ == 0) {
+        // `period_` remains meaningful for the later transition back to 1x,
+        // but uncapped waits do not consult it.
+        period_ = base_period_;
+    } else {
+        period_ = base_period_ / speed_multiplier_;
+        if (period_.count() < 1) period_ = std::chrono::nanoseconds(1);
+    }
+    reset();
+}
+
 void FramePacer::wait_for_next_frame() {
-    if (uncapped_) {
+    if (uncapped()) {
         next_ = clock::now();  // keep the deadline current for re-cap
         return;
     }

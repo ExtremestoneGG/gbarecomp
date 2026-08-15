@@ -6,7 +6,8 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "runtime_arm.h"            // g_cpu, g_runtime_fn_entry_hook
+#include "runtime_arm.h"            // g_cpu
+#include "function_observer_registry.h"
 #include "runtime_bus_bridge.h"     // gbarecomp::active_bus()
 #include "gba_bus.h"                // GbaBus raw region pointers, io()
 #include "gba_io.h"                 // GbaIo::raw()
@@ -257,12 +258,11 @@ void ws_sidecar_init_from_env() {
     std::memset(g_cache, 0, sizeof(g_cache));
     std::memset(g_cache_valid, 0, sizeof(g_cache_valid));
     std::memset(g_cache_world, 0xFF, sizeof(g_cache_world));  // -1 sentinel
-    if (g_runtime_fn_entry_hook && g_runtime_fn_entry_hook !=
-            &ws_sidecar_fn_entry_hook) {
-        std::fprintf(stderr, "[ws-sidecar] WARNING: fn-entry hook already "
-            "installed by another probe; sidecar overriding\n");
+    if (!register_legacy_function_entry_probe(&ws_sidecar_fn_entry_hook)) {
+        std::fprintf(stderr,
+            "[ws-sidecar] NOT armed: function observer registry is full\n");
+        return;
     }
-    g_runtime_fn_entry_hook = &ws_sidecar_fn_entry_hook;
     gba::g_ws_tilemap_provider = &ws_sidecar_provider_adapter;  // PPU margin source
     g_enabled = true;
     std::fprintf(stderr, "[ws-sidecar] armed: DrawMetatileAt=0x%08X "

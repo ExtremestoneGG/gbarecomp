@@ -30,6 +30,8 @@
 #include "gba_rom_header.h"
 #include "host_platform.h"
 #include "host_window.h"
+#include "multi_frame_share.h"
+#include "function_observer_registry.h"
 #include "runtime_arm.h"
 #include "runtime_bus_bridge.h"
 #include "save_config.h"
@@ -37,6 +39,7 @@
 #include "overlay_loader.h"
 #if defined(GBARECOMP_ENABLE_MODS)
 #include "mod_runtime.h"
+#include "native_mod_hooks.h"
 #endif
 #include "../gba/sha1.h"
 #include "snapshot.h"
@@ -82,6 +85,8 @@ extern "C" unsigned long long g_runtime_irq_entries;
 // instead of unwinding the guest stack — see the windowed runner below.
 void runtime_set_frame_present_hook(std::function<bool()>);
 void runtime_set_host_service_hook(std::function<void()>);
+void runtime_request_frame_unwind();
+void runtime_clear_frame_unwind();
 
 #ifndef GBARECOMP_DEFAULT_GAME_CONFIG
 #define GBARECOMP_DEFAULT_GAME_CONFIG "game.toml"
@@ -147,6 +152,13 @@ struct Args {
     int frames = -1;
     int scale = 3;
     int tcp_port = 0;
+    // Windows multi-instance worker transport. The compositor creates the
+    // named mapping; a TCP-stepped worker publishes one complete RGB frame
+    // into it before acknowledging the step.
+    std::string frame_share;
+    // Internal multi-instance worker override. Each worker gets an isolated
+    // catalog state file so simultaneous startup cannot race on mods/state.toml.
+    std::string mod_root;
     bool steps_set = false;
     bool frames_set = false;
     bool window_set = false;
@@ -171,6 +183,8 @@ struct Args {
     bool sharp_filter = false;    // --sharp-filter 1: integer prescale + linear finish
     bool affine_filter = false;   // --affine-filter 1: game-authorized smoothing
     float gyro_sensitivity = 0.25f; // --gyro-sensitivity 0.25..4.00
+    int controller_deadzone_pct = 50; // --controller-deadzone 0..100
+    std::string controller_guid;      // --controller-guid: preferred SDL GUID
     // [audio] shadow = true|false — arm the MP2K verified-enhancement shadow
     // mixer (default off). GBARECOMP_AUDIO_SHADOW overrides at launch.
     bool audio_shadow = false;
@@ -201,6 +215,9 @@ struct Args {
 // vocabulary, and the F1..F9 bindings are exactly the hidden knowledge the
 // menu exists to replace.
 #define GBARECOMP_UI_KEY_STATE_SLOT "system.state_slot"
+#define GBARECOMP_UI_KEY_FAST_FORWARD_SPEED "system.fast_forward_speed"
+#define GBARECOMP_UI_KEY_RESTART_LAUNCHER "system.restart_launcher"
+#define GBARECOMP_UI_KEY_START_MULTITELAS "multitelas.start"
 #define GBARECOMP_UI_KEY_FPS        "display.fps_readout"
 
 struct RuntimeUiContext {
@@ -211,9 +228,10 @@ struct RuntimeUiContext {
     bool view_mode_dirty = false;
     // Menu-driven state slots, drained by the main loop alongside the
     // equivalent hotkeys so both paths share one implementation.
-    int state_slot = 1;
     int pending_save_slot = 0;
     int pending_load_slot = 0;
+    bool pending_restart_launcher = false;
+    bool pending_start_multitelas = false;
     // Game-supplied handlers for keys the engine does not own.
     const RunOptions* opts = nullptr;
 };
@@ -227,7 +245,11 @@ int runtime_ui_get(void* opaque, const RecompRuntimeUiItem* item, int* out) {
     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_LINEAR_FILTER) == 0) *out = c->window->linear_filter();
     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_AUDIO) == 0) *out = c->window->audio_enabled();
     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_VOLUME) == 0) *out = c->window->volume();
-    else if (std::strcmp(item->key, GBARECOMP_UI_KEY_STATE_SLOT) == 0) *out = c->state_slot;
+    else if (std::strcmp(item->key, GBARECOMP_UI_KEY_STATE_SLOT) == 0)
+        *out = c->window->state_slot();
+    else if (std::strcmp(item->key,
+                         GBARECOMP_UI_KEY_FAST_FORWARD_SPEED) == 0)
+        *out = c->window->fast_forward_multiplier();
     else if (std::strcmp(item->key, GBARECOMP_UI_KEY_FPS) == 0) *out = c->window->fps_readout();
 #if defined(RECOMP_RUNTIME_UI_KEY_GYRO_SENSITIVITY)
     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_GYRO_SENSITIVITY) == 0 &&
@@ -255,7 +277,10 @@ int runtime_ui_set(void* opaque, const RecompRuntimeUiItem* item, int value) {
     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_VOLUME) == 0)
         c->window->set_volume(value);
     else if (std::strcmp(item->key, GBARECOMP_UI_KEY_STATE_SLOT) == 0)
-        c->state_slot = (value < 1) ? 1 : (value > 9 ? 9 : value);
+        return c->window->set_state_slot(value) ? 1 : 0;
+    else if (std::strcmp(item->key,
+                         GBARECOMP_UI_KEY_FAST_FORWARD_SPEED) == 0)
+        return c->window->set_fast_forward_multiplier(value) ? 1 : 0;
     else if (std::strcmp(item->key, GBARECOMP_UI_KEY_FPS) == 0)
         c->window->set_fps_readout(value != 0);
 #if defined(RECOMP_RUNTIME_UI_KEY_GYRO_SENSITIVITY)
@@ -280,12 +305,28 @@ int runtime_ui_action(void* opaque, const RecompRuntimeUiItem* item) {
     // at the same clean dispatch boundary the hotkeys use, never from inside a
     // menu callback mid-frame.
     if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_SAVE_STATE) == 0) {
-        c->pending_save_slot = c->state_slot;
+        c->pending_save_slot = c->window ? c->window->state_slot() : 1;
         recomp_runtime_ui_close(c->ui);
         return 1;
     }
     if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_LOAD_STATE) == 0) {
-        c->pending_load_slot = c->state_slot;
+        c->pending_load_slot = c->window ? c->window->state_slot() : 1;
+        recomp_runtime_ui_close(c->ui);
+        return 1;
+    }
+    if (std::strcmp(item->key, GBARECOMP_UI_KEY_RESTART_LAUNCHER) == 0) {
+        if (!c->window || !c->window->request_launcher_on_next_start())
+            return 0;
+        c->pending_restart_launcher = true;
+        recomp_runtime_ui_close(c->ui);
+        return 1;
+    }
+    if (std::strcmp(item->key, GBARECOMP_UI_KEY_START_MULTITELAS) == 0) {
+        if (!c->opts || !c->opts->multi_instance_handoff_path ||
+            !c->opts->multi_instance_handoff_path[0]) {
+            return 0;
+        }
+        c->pending_start_multitelas = true;
         recomp_runtime_ui_close(c->ui);
         return 1;
     }
@@ -720,10 +761,12 @@ void find_config_arg(int argc, char** argv, Args* args) {
              s == "--rom-sha1" || s == "--steps" || s == "--frames" ||
              s == "--scale" || s == "--tcp" || s == "--dump-bmp" ||
              s == "--dump-png" || s == "--load-state" ||
+             s == "--frame-share" || s == "--mod-root" ||
              s == "--view-width" || s == "--widescreen" ||
              s == "--save" || s == "--save-path" ||
              s == "--gyro-sensitivity" || s == "--sharp-filter" ||
-             s == "--affine-filter") &&
+             s == "--affine-filter" || s == "--controller-deadzone" ||
+             s == "--controller-guid") &&
             i + 1 < argc) {
             ++i;
             continue;
@@ -975,6 +1018,42 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
             }
             continue;
         }
+        if (s == "--frame-share") {
+            const char* v = need_value("--frame-share");
+            if (!v || !*v) {
+                if (err) *err = "invalid --frame-share value";
+                return false;
+            }
+            args->frame_share = v;
+            continue;
+        }
+        if (s == "--mod-root") {
+            const char* v = need_value("--mod-root");
+            if (!v || !*v) {
+                if (err) *err = "invalid --mod-root value";
+                return false;
+            }
+            args->mod_root = v;
+            continue;
+        }
+        if (s == "--controller-deadzone") {
+            const char* v = need_value("--controller-deadzone");
+            if (!v || !parse_int(v, &args->controller_deadzone_pct) ||
+                args->controller_deadzone_pct < 0 ||
+                args->controller_deadzone_pct > 100) {
+                if (err)
+                    *err = "invalid --controller-deadzone value "
+                           "(expected 0..100)";
+                return false;
+            }
+            continue;
+        }
+        if (s == "--controller-guid") {
+            const char* v = need_value("--controller-guid");
+            if (!v) return false;
+            args->controller_guid = v;
+            continue;
+        }
         if (s == "--quiet") {
             args->quiet = true;
             continue;
@@ -1087,7 +1166,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     gba::g_ws_pillarbox = 0;
     gba::g_ws_pillarbox_left = 0;
     gba::g_ws_pillarbox_right = 0;
-    g_runtime_fn_entry_hook = nullptr;
+#if defined(GBARECOMP_ENABLE_MODS)
+    reset_native_mod_hooks();
+#endif
+    reset_function_observers();
     g_runtime_thumb_alu_imm_override = nullptr;
     Args args;
 
@@ -1137,7 +1219,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         const std::filesystem::path executable_dir =
             executable.has_parent_path() ? executable.parent_path()
                                          : std::filesystem::path(".");
-        if (!mod_runtime_initialize(executable_dir / "mods",
+        const std::filesystem::path mod_root = args.mod_root.empty()
+            ? executable_dir / "mods"
+            : std::filesystem::path(args.mod_root);
+        if (!mod_runtime_initialize(mod_root,
                                     opts.mod_game_id, args.rom_sha1, &err)) {
             std::fprintf(stderr,
                          "[gbarecomp:runtime] mods unavailable: %s\n",
@@ -1711,6 +1796,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     runtime_init(&bus);
     reset_recomp_cpu();
     self_heal_reset();  // fresh coverage tally for this machine bring-up
+#if defined(GBARECOMP_ENABLE_MODS)
+    // Safe lifecycle boundary: bus/PPU binding and the CPU reset are complete,
+    // and no generated host frames exist yet.
+    native_mod_notify_reset();
+#endif
 
     // Boot HLE: skip the BIOS intro. On a fresh boot (never when resuming a
     // savestate) with HLE on and no keep-intro opt-out, synthesize the post-boot
@@ -1764,10 +1854,23 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     uint64_t swi_entries = 0;
     int frames_presented = 0;
     bool host_quit = false;
+    bool host_restart_launcher = false;
+    bool host_restart_game = false;
+    bool host_start_multitelas = false;
     // Pause hotkey (config.ini [KeyMap] Pause, default Shift+P): while set,
     // the run loop stops stepping the guest but keeps pumping input and
     // re-presenting the last frame.
     bool host_paused = false;
+
+#if defined(GBARECOMP_ENABLE_MODS)
+    uint64_t native_mod_last_vblank = g_runtime_vblank_starts;
+    auto dispatch_native_mod_frames = [&]() {
+        const uint64_t current = g_runtime_vblank_starts;
+        while (native_mod_last_vblank < current) {
+            native_mod_dispatch_frame(++native_mod_last_vblank);
+        }
+    };
+#endif
 
     auto pump_idle = [&](uint32_t max_cycles) -> uint32_t {
         uint32_t chunk = ppu.cycles_until_next_event();
@@ -1855,6 +1958,9 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                 idle_budget -= chunk;
             }
             ++taken;
+#if defined(GBARECOMP_ENABLE_MODS)
+            dispatch_native_mod_frames();
+#endif
             sync_frame_counter();
             return true;
         }
@@ -1873,6 +1979,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
             runtime_dispatch(g_cpu.R[15]);
         }
         ++taken;
+#if defined(GBARECOMP_ENABLE_MODS)
+        // runtime_dispatch has fully unwound here. Frame callbacks may safely
+        // inspect or mutate guest state without any stale generated C frames.
+        dispatch_native_mod_frames();
+#endif
         sync_frame_counter();
         return true;
     };
@@ -1896,10 +2007,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     };
 
     // ── Save-state hooks ───────────────────────────────────────────
-    // Only ever invoked at a clean dispatch boundary: TCP commands run
-    // between step calls, and the host-window hotkey is sampled at the
-    // top of a loop iteration (never mid-runtime_dispatch). See
-    // src/debug/snapshot.h for why that boundary is the only safe one.
+    // Only ever invoked with the generated host C stack empty: TCP commands
+    // run between step calls, while a window hotkey requests a one-shot full
+    // unwind and is drained by the runner below. See src/debug/snapshot.h for
+    // why loading inside the old guest stack would be unsafe.
     auto make_snapshot_ctx = [&]() {
         debug::SnapshotContext sc;
         sc.bus            = &bus;
@@ -1927,6 +2038,9 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         g_runtime_cycles = 0;
         runtime_fp_reset();
         ++g_runtime_state_epoch;
+#if defined(GBARECOMP_ENABLE_MODS)
+        native_mod_notify_state_loaded();
+#endif
         return true;
     };
 
@@ -1993,6 +2107,74 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         std::fflush(wram_trace_log);
     };
 
+    MultiFrameShare multi_frame_share;
+    std::vector<std::uint8_t> multi_frame_scratch;
+    if (!args.frame_share.empty()) {
+        if (args.tcp_port <= 0) {
+            std::fprintf(stderr,
+                         "[gbarecomp:runtime] --frame-share requires --tcp\n");
+            gbarecomp::overlay_loader_shutdown();
+            runtime_shutdown();
+            return 1;
+        }
+        std::string share_error;
+        if (!multi_frame_share.open(args.frame_share, &share_error)) {
+            std::fprintf(stderr,
+                         "[gbarecomp:runtime] could not open frame share "
+                         "\"%s\": %s\n",
+                         args.frame_share.c_str(), share_error.c_str());
+            gbarecomp::overlay_loader_shutdown();
+            runtime_shutdown();
+            return 1;
+        }
+    }
+    auto publish_multi_frame = [&]() -> bool {
+        if (!multi_frame_share.is_open()) return true;
+        const std::uint8_t* rgb = nullptr;
+        if (ppu.has_latched_framebuffer()) {
+            rgb = ppu.latched_framebuffer();
+        } else {
+            multi_frame_scratch.assign(ppu.render_bytes(), 0);
+            ppu.render(multi_frame_scratch.data(),
+                       bus.io().read16(0x000), bus.io().raw(),
+                       bus.vram_ptr(), bus.oam_ptr(), bus.pal_ptr());
+            rgb = multi_frame_scratch.data();
+        }
+        std::string share_error;
+        if (!multi_frame_share.publish(
+                rgb, static_cast<std::uint32_t>(ppu.render_width()),
+                static_cast<std::uint32_t>(ppu.render_height()),
+                &share_error)) {
+            std::fprintf(stderr,
+                         "[gbarecomp:runtime] frame-share publish failed: %s\n",
+                         share_error.c_str());
+            return false;
+        }
+        return true;
+    };
+
+    // The historical TCP path returned before the common headless load-state
+    // block. Multi-instance workers need the same deterministic starting
+    // snapshot as ordinary headless runs, so restore it before the server
+    // begins accepting frame steps and remember not to restore it twice.
+    bool initial_state_loaded = false;
+    if (args.tcp_port > 0 && !args.load_state.empty()) {
+        std::string state_error;
+        if (!do_savestate_load(args.load_state, state_error)) {
+            std::fprintf(stderr,
+                         "[gbarecomp:runtime] --load-state \"%s\" failed: %s\n",
+                         args.load_state.c_str(), state_error.c_str());
+            gbarecomp::overlay_loader_shutdown();
+            runtime_shutdown();
+            return 1;
+        }
+        initial_state_loaded = true;
+        std::printf("savestate_loaded path=\"%s\" pc=0x%08x frame=%llu\n",
+                    args.load_state.c_str(), g_cpu.R[15],
+                    static_cast<unsigned long long>(ppu.frame_count()));
+        std::fflush(stdout);
+    }
+
     if (args.tcp_port > 0) {
         // ── Free-run threading model ───────────────────────────────────────
         // The game CORE runs on a dedicated thread; the TCP server runs on THIS
@@ -2015,6 +2197,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         bool ctl_parked    = true;
         bool ctl_step_done = false;
         bool ctl_step_ok   = true;
+        std::uint64_t ctl_batch_requested = 1;
+        std::uint64_t ctl_batch_completed = 0;
 
         std::thread game_thread([&]() {
             for (;;) {
@@ -2029,15 +2213,25 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                 }
                 if (st == RS_QUIT) break;
                 if (st == RS_PAUSED) continue;
-                // RS_RUNNING / RS_STEP: run one frame. May wedge inside a freeze
+                // RS_RUNNING runs one frame. RS_STEP can run a whole requested
+                // batch inside this game-thread wake, avoiding one condition-
+                // variable roundtrip per frame in the multi-instance path.
                 // (step_frame never returns); the server thread stays live for
                 // observation regardless. set_keyinput writes bus.io directly and
                 // persists, so input set before `continue` holds across frames.
-                bool ok = step_frame();
-                if (ok) wram_trace_tick();
+                const std::uint64_t requested =
+                    st == RS_STEP ? ctl_batch_requested : 1u;
+                std::uint64_t completed = 0;
+                bool ok = true;
+                for (; completed < requested; ++completed) {
+                    ok = step_frame();
+                    if (!ok) break;
+                    wram_trace_tick();
+                }
                 std::lock_guard<std::mutex> lk(ctl_m);
                 if (st == RS_STEP) {
                     ctl_step_ok   = ok;
+                    ctl_batch_completed = completed;
                     ctl_step_done = true;
                     ctl_state     = RS_PAUSED;
                     ctl_cv.notify_all();
@@ -2071,13 +2265,25 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         // Synchronous step: drive ONE frame on the game thread and wait for it.
         // Same observable semantics as the old in-line step (the WRAM trace fires
         // on the game thread inside step). Oracle lockstep scripts are unaffected.
-        ctx.step = [&]() -> bool {
+        auto step_batch = [&](std::uint64_t count) -> std::uint64_t {
+            if (count == 0) return 0;
             std::unique_lock<std::mutex> lk(ctl_m);
             ctl_step_done = false;
+            ctl_batch_requested = count;
+            ctl_batch_completed = 0;
             ctl_state     = RS_STEP;
             ctl_cv.notify_all();
             ctl_cv.wait(lk, [&] { return ctl_step_done; });
-            return ctl_step_ok;
+            const bool ok = ctl_step_ok;
+            const std::uint64_t completed = ctl_batch_completed;
+            lk.unlock();
+            if (completed > 0 && !publish_multi_frame()) return 0;
+            (void)ok;
+            return completed;
+        };
+        ctx.run_frames = step_batch;
+        ctx.step = [&]() -> bool {
+            return step_batch(1) == 1;
         };
         ctx.step_inst = step_once;
         ctx.savestate_save = [&](const std::string& p, std::string& e) -> bool {
@@ -2097,6 +2303,35 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         ctx.fp_save = [](const std::string& p) {
             return runtime_fp_save_file(p.c_str());
         };
+        if (opts.multi_instance_rng_address != 0) {
+            const std::uint32_t rng_address =
+                opts.multi_instance_rng_address;
+            const bool valid_rng_address =
+                (rng_address >= 0x02000000u &&
+                 rng_address <= 0x0203FFFCu) ||
+                (rng_address >= 0x03000000u &&
+                 rng_address <= 0x03007FFCu);
+            if (valid_rng_address && (rng_address & 3u) == 0) {
+                std::uint8_t* const rng_ptr = rng_address < 0x03000000u
+                    ? bus.ewram_ptr() + (rng_address - 0x02000000u)
+                    : bus.iwram_ptr() + (rng_address - 0x03000000u);
+                ctx.run_seed_set = [&, rng_ptr](std::uint32_t seed) {
+                    if (!park_and_wait(2000)) return false;
+                    // This is supervisor state injection at a parked frame
+                    // boundary, not a guest bus transaction. Bypass gameplay
+                    // write observers so mods cannot consume the seed write.
+                    std::memcpy(rng_ptr, &seed, sizeof(seed));
+                    std::uint32_t observed = 0;
+                    std::memcpy(&observed, rng_ptr, sizeof(observed));
+                    return observed == seed;
+                };
+                ctx.run_seed_get = [rng_ptr]() {
+                    std::uint32_t seed = 0;
+                    std::memcpy(&seed, rng_ptr, sizeof(seed));
+                    return seed;
+                };
+            }
+        }
         ctx.misses_query = []() {
             return gbarecomp::self_heal_misses_json();
         };
@@ -2331,11 +2566,16 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                       runtime_title,
                       args.screen.empty() ? nullptr : args.screen.c_str(),
                       args.linear_filter, args.sharp_filter,
-                      resize_view_enabled)) {
+                      resize_view_enabled,
+                      opts.launcher_custom_game_window,
+                      opts.launcher_game_window_width,
+                      opts.launcher_game_window_height)) {
             gbarecomp::overlay_loader_shutdown();
             runtime_shutdown();
             return 1;
         }
+        win.configure_gamepad(args.controller_guid.c_str(),
+                              args.controller_deadzone_pct);
         // Rebindable input: keybinds.ini (player buttons, recomp-ui generic
         // format) + config.ini [KeyMap] (system hotkeys), both next to the
         // exe. Missing files leave the built-in defaults.
@@ -2345,7 +2585,9 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                 std::filesystem::path p(argv[0]);
                 if (p.has_parent_path()) exe_dir = p.parent_path().string();
             }
-            win.load_input_config(exe_dir.c_str());
+            win.load_input_config(exe_dir.c_str(),
+                                  opts.launcher_config_filename,
+                                  opts.launcher_keybinds_filename);
         }
         if (args.fullscreen) win.set_fullscreen(args.fullscreen);
         win.set_volume(args.volume);
@@ -2355,7 +2597,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
 #if defined(RECOMP_RUNTIME_UI_KEY_GYRO_SENSITIVITY)
         static const RecompRuntimeUiItem gyro_item{
             RECOMP_RUNTIME_UI_KEY_GYRO_SENSITIVITY,
-            "Motion",
+            "Settings",
             "Gyro sensitivity",
             "Adjust phone or controller motion steering.",
             RECOMP_RUNTIME_UI_INT,
@@ -2369,8 +2611,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
 #endif
         RecompRuntimeUiStandardConfig runtime_ui_config{};
         runtime_ui_config.menu.title = runtime_title;
-        runtime_ui_config.menu.subtitle = "Game Boy Advance runtime settings";
-        runtime_ui_config.menu.theme = "gba";
+        runtime_ui_config.menu.subtitle = "Game settings";
+        runtime_ui_config.menu.theme =
+            (opts.launcher_theme && opts.launcher_theme[0])
+                ? opts.launcher_theme : "gba";
         runtime_ui_config.menu.callbacks.context = &runtime_ui_context;
         runtime_ui_config.menu.callbacks.get_value = runtime_ui_get;
         runtime_ui_config.menu.callbacks.set_value = runtime_ui_set;
@@ -2383,10 +2627,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         runtime_ui_config.features =
             RECOMP_RUNTIME_UI_STANDARD_LINEAR_FILTER |
             RECOMP_RUNTIME_UI_STANDARD_AUDIO |
-            RECOMP_RUNTIME_UI_STANDARD_VOLUME |
-            RECOMP_RUNTIME_UI_STANDARD_SAVE_STATE |
-            RECOMP_RUNTIME_UI_STANDARD_LOAD_STATE |
-            RECOMP_RUNTIME_UI_STANDARD_RESUME;
+            RECOMP_RUNTIME_UI_STANDARD_VOLUME;
         // INTEGER_SCALE is deliberately absent: HostWindow::adjust_scale only
         // ever produces integer scales (clamped 1..8), so there is no
         // fractional mode for a toggle to switch off. Offering one would
@@ -2418,7 +2659,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
 #endif
         RecompRuntimeUiItem slot_item{};
         slot_item.key         = GBARECOMP_UI_KEY_STATE_SLOT;
-        slot_item.section     = "System";
+        slot_item.section     = "Save states";
         slot_item.label       = "State slot";
         slot_item.description = "Slot used by Save state and Load state "
                                 "(same slots as F1-F9).";
@@ -2428,9 +2669,85 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         slot_item.step        = 1;
         runtime_ui_extras.push_back(slot_item);
 
+        RecompRuntimeUiItem save_state_item{};
+        save_state_item.key = RECOMP_RUNTIME_UI_KEY_SAVE_STATE;
+        save_state_item.section = "Save states";
+        save_state_item.label = "Save state";
+        save_state_item.description =
+            "Capture the game now in the selected slot.";
+        save_state_item.type = RECOMP_RUNTIME_UI_ACTION;
+        runtime_ui_extras.push_back(save_state_item);
+
+        RecompRuntimeUiItem load_state_item{};
+        load_state_item.key = RECOMP_RUNTIME_UI_KEY_LOAD_STATE;
+        load_state_item.section = "Save states";
+        load_state_item.label = "Load state";
+        load_state_item.description =
+            "Return to the snapshot stored in the selected slot.";
+        load_state_item.type = RECOMP_RUNTIME_UI_ACTION;
+        runtime_ui_extras.push_back(load_state_item);
+
+        static const char* const fast_forward_choices[] = {
+            "1x", "2x", "3x", "4x", "5x", "6x", "7x", "8x", "9x",
+            "10x", "11x", "12x", "13x", "14x", "15x", "16x",
+            "Unlimited",
+        };
+        static const int fast_forward_values[] = {
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0,
+        };
+        RecompRuntimeUiItem fast_forward_item{};
+        fast_forward_item.key = GBARECOMP_UI_KEY_FAST_FORWARD_SPEED;
+        fast_forward_item.section = "Play";
+        fast_forward_item.label = "Fast-forward speed";
+        fast_forward_item.description =
+            "Speed used while the Turbo binding is held; release returns to "
+            "1x.";
+        fast_forward_item.type = RECOMP_RUNTIME_UI_CHOICE;
+        fast_forward_item.minimum = 0;
+        fast_forward_item.maximum = 16;
+        fast_forward_item.step = 1;
+        fast_forward_item.choices = fast_forward_choices;
+        fast_forward_item.choice_count =
+            sizeof(fast_forward_choices) / sizeof(fast_forward_choices[0]);
+        fast_forward_item.choice_values = fast_forward_values;
+        runtime_ui_extras.push_back(fast_forward_item);
+
+        RecompRuntimeUiItem restart_launcher_item{};
+        restart_launcher_item.key = GBARECOMP_UI_KEY_RESTART_LAUNCHER;
+        restart_launcher_item.section = "Play";
+        restart_launcher_item.label = "Restart to launcher";
+        restart_launcher_item.description =
+            "Save, close the game safely, and show the launcher on restart.";
+        restart_launcher_item.type = RECOMP_RUNTIME_UI_ACTION;
+        runtime_ui_extras.push_back(restart_launcher_item);
+
+        if (opts.mod_game_id && opts.mod_game_id[0]) {
+            RecompRuntimeUiItem manage_mods_item{};
+            manage_mods_item.key = GBARECOMP_UI_KEY_RESTART_LAUNCHER;
+            manage_mods_item.section = kRuntimeUiModsSection;
+            manage_mods_item.label = "Manage installed mods";
+            manage_mods_item.description =
+                "Save safely and return to the launcher to manage mods.";
+            manage_mods_item.type = RECOMP_RUNTIME_UI_ACTION;
+            runtime_ui_extras.push_back(manage_mods_item);
+        }
+
+        if (opts.multi_instance_handoff_path &&
+            opts.multi_instance_handoff_path[0]) {
+            RecompRuntimeUiItem multitelas_item{};
+            multitelas_item.key = GBARECOMP_UI_KEY_START_MULTITELAS;
+            multitelas_item.section = "Multitelas";
+            multitelas_item.label = "Add a synchronized screen";
+            multitelas_item.description =
+                "Continue from this exact point in two independent shiny-hunt runs.";
+            multitelas_item.type = RECOMP_RUNTIME_UI_ACTION;
+            runtime_ui_extras.push_back(multitelas_item);
+        }
+
         RecompRuntimeUiItem fps_item{};
         fps_item.key         = GBARECOMP_UI_KEY_FPS;
-        fps_item.section     = "Display";
+        fps_item.section     = opts.launcher_custom_game_window
+                                   ? "Settings" : "Display";
         fps_item.label       = "Show FPS";
         fps_item.description = "Presents-per-second in the window title bar.";
         fps_item.type        = RECOMP_RUNTIME_UI_BOOL;
@@ -2563,6 +2880,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                 input_replay_events[input_replay_index].keyinput);
     };
 
+    // Host quick-state actions are first captured by the input pump, then
+    // executed only after any present-in-place generated C stack has fully
+    // unwound to this runner. Loading while still inside the old guest stack
+    // would restore g_cpu/memory but then resume stale host frames.
+    int pending_host_save_slot = 0;
+    int pending_host_load_slot = 0;
+
     auto pump_host_input = [&]() {
         if (!args.window) return;
         auto ev = win.pump();
@@ -2618,7 +2942,14 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                         step + 1, kSolarSteps[step]);
             std::fflush(stdout);
         }
-        if (pacer) pacer->set_uncapped(ev.fast_forward);
+        if (pacer) {
+            // Hold semantics: configured 2..16x is still wall-clock paced;
+            // `Unlimited` arrives as 0 and skips the wait. Releasing either
+            // keyboard or controller binding always transitions back to 1x.
+            pacer->set_speed_multiplier(
+                ev.fast_forward ? ev.fast_forward_multiplier : 1);
+        }
+        win.set_fast_forward_active(ev.fast_forward);
         // System hotkeys (config.ini [KeyMap], rebindable in the launcher).
         if (ev.toggle_fullscreen) {
             // Toggle between windowed and the configured mode. A session
@@ -2640,6 +2971,24 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
             if (!host_paused && pacer) pacer->reset();
         }
 #if defined(GBARECOMP_RUNTIME_UI)
+        if (runtime_ui_context.pending_restart_launcher) {
+            runtime_ui_context.pending_restart_launcher = false;
+            runtime_ui_context.pending_save_slot = 0;
+            runtime_ui_context.pending_load_slot = 0;
+            host_restart_launcher = true;
+            host_quit = true;
+        }
+        if (runtime_ui_context.pending_start_multitelas) {
+            runtime_ui_context.pending_start_multitelas = false;
+            runtime_ui_context.pending_save_slot = 0;
+            runtime_ui_context.pending_load_slot = 0;
+            host_start_multitelas = true;
+            runtime_request_frame_unwind();
+        }
+        if (ev.reset_console) {
+            host_restart_game = true;
+            host_quit = true;
+        }
         // Fold a menu request into the hotkey path so save/load has exactly
         // one implementation regardless of how the player asked for it.
         if (runtime_ui_context.pending_save_slot) {
@@ -2651,40 +3000,72 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
             runtime_ui_context.pending_load_slot = 0;
         }
 #endif
-        if (ev.save_slot) {
-            std::string path = slot_path(ev.save_slot);
+        if (ev.save_slot || ev.load_slot) {
+            if (ev.save_slot) pending_host_save_slot = ev.save_slot;
+            if (ev.load_slot) pending_host_load_slot = ev.load_slot;
+            runtime_request_frame_unwind();
+        }
+    };
+
+    auto drain_pending_host_states = [&]() -> bool {
+        if (!pending_host_save_slot && !pending_host_load_slot &&
+            !host_start_multitelas) return false;
+        // We are now back in run_game with no generated host frames alive.
+        runtime_clear_frame_unwind();
+        const int save_slot = pending_host_save_slot;
+        const int load_slot = pending_host_load_slot;
+        pending_host_save_slot = 0;
+        pending_host_load_slot = 0;
+
+        if (host_start_multitelas) {
+            std::string e;
+            if (opts.multi_instance_handoff_path &&
+                do_savestate_save(opts.multi_instance_handoff_path, e)) {
+                std::printf("multitelas_handoff_saved path=\"%s\"\n",
+                            opts.multi_instance_handoff_path);
+                std::fflush(stdout);
+                host_quit = true;
+            } else {
+                std::fprintf(stderr,
+                    "[gbarecomp:runtime] Multitelas handoff failed: %s\n",
+                    e.empty() ? "no writable handoff path" : e.c_str());
+                host_start_multitelas = false;
+            }
+            return true;
+        }
+
+        if (save_slot) {
+            const std::string path = slot_path(save_slot);
             std::string e;
             if (do_savestate_save(path, e)) {
                 std::printf("savestate_saved slot=%d path=\"%s\"\n",
-                            ev.save_slot, path.c_str());
+                            save_slot, path.c_str());
                 std::fflush(stdout);
             } else {
                 std::fprintf(stderr,
                              "[gbarecomp:runtime] savestate save (slot %d) "
-                             "failed: %s\n", ev.save_slot, e.c_str());
+                             "failed: %s\n", save_slot, e.c_str());
             }
         }
-        if (ev.load_slot) {
-            std::string path = slot_path(ev.load_slot);
+        if (load_slot) {
+            const std::string path = slot_path(load_slot);
             std::string e;
             if (do_savestate_load(path, e)) {
                 std::printf("savestate_loaded slot=%d path=\"%s\" pc=0x%08x "
-                            "frame=%llu\n", ev.load_slot, path.c_str(),
+                            "frame=%llu\n", load_slot, path.c_str(),
                             g_cpu.R[15],
                             static_cast<unsigned long long>(ppu.frame_count()));
                 std::fflush(stdout);
-                // Force the next iteration to re-present the restored
-                // frame instead of waiting for frame_count to advance.
+                // Force the next iteration to re-present the restored frame.
                 last_presented_frame = ppu.frame_count() - 1;
-                // The load jumped guest time; realign the pacer so it
-                // doesn't burn the accumulated lag catching up.
                 if (pacer) pacer->reset();
             } else {
                 std::fprintf(stderr,
                              "[gbarecomp:runtime] savestate load (slot %d) "
-                             "failed: %s\n", ev.load_slot, e.c_str());
+                             "failed: %s\n", load_slot, e.c_str());
             }
         }
+        return load_slot != 0;
     };
 
     if (args.window) {
@@ -2760,7 +3141,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     // self-heal at a deep-gameplay finder gap) without driving blind input
     // through the intro. do_savestate_load realigns the frame counter and
     // re-origins the fingerprint clock at the load point.
-    if (!args.load_state.empty()) {
+    if (!initial_state_loaded && !args.load_state.empty()) {
         std::string e;
         if (do_savestate_load(args.load_state, e)) {
             std::printf("savestate_loaded path=\"%s\" pc=0x%08x frame=%llu\n",
@@ -3000,18 +3381,23 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     constexpr uint64_t kSaveFlushIntervalFrames = 60;
     uint64_t save_last_flush_frame = ppu.frame_count();
     if (input_replay_requested) apply_input_replay();
-    if (args.window) pump_host_input();
+    if (args.window) {
+        pump_host_input();
+        drain_pending_host_states();
+    }
 
     for (int i = 0; i < step_budget && !host_quit; ++i) {
         // Paused: hold the guest still, keep the window alive (input pump,
         // re-present, ~100 Hz idle). Applies to windowed play only.
         while (host_paused && !host_quit && args.window) {
             pump_host_input();
+            drain_pending_host_states();
             win.present(live_fb.data());
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         if (host_quit) break;
         if (!step_once()) break;
+        if (drain_pending_host_states()) continue;
         if (input_replay_requested) {
             apply_input_replay();
         } else if (demo_input) {
@@ -3067,6 +3453,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
             if (dispatches_since_pump >= 512) {
                 pump_host_input();
                 dispatches_since_pump = 0;
+                if (drain_pending_host_states()) continue;
             }
             uint64_t frame = ppu.frame_count();
             if (frame != last_presented_frame) {
@@ -3098,6 +3485,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                 if (n > 0) win.push_audio_samples(audio_buf, n);
                 const uint64_t fp_t3 = FramePhaseRing::now_ns();
                 pump_host_input();
+                if (drain_pending_host_states()) continue;
                 const uint64_t fp_t4 = FramePhaseRing::now_ns();
                 dispatches_since_pump = 0;
                 last_presented_frame = frame;
@@ -3106,7 +3494,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                     host_quit = true;
                 }
                 // Pace to real GBA time. Decoupled from monitor vsync
-                // (MC-HP-004); hold Tab to uncap (fast-forward).
+                // (MC-HP-004); the rebindable Turbo action temporarily selects
+                // its configured paced multiplier (or explicit Unlimited).
                 if (pacer) pacer->wait_for_next_frame();
                 frame_phase.record(frame, fp_t0, fp_t1, fp_t2, fp_t3, fp_t4,
                                    FramePhaseRing::now_ns());
@@ -3263,7 +3652,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     gbarecomp::overlay_loader_shutdown();  // join worker + drain before banner
     emit_exit_diagnostics();
     runtime_shutdown();
-    return save_ok ? 0 : 1;
+    if (!save_ok) return 1;
+    if (host_restart_launcher) return kExitRestartLauncher;
+    if (host_restart_game) return kExitRestartGame;
+    if (host_start_multitelas) return kExitStartMultitelas;
+    return 0;
 }
 
 }  // namespace gbarecomp

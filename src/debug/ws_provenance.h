@@ -3,7 +3,7 @@
 // A DEBUG-ONLY, always-on host-side mirror of which WORLD metatile currently
 // owns each slot of a Pokémon-style field BG tilemap ring (32x32 tiles =
 // 256x256 px). It is fed continuously by the recompiler's GENERAL
-// function-entry hook (g_runtime_fn_entry_hook in runtime_arm.h) watching the
+// function-observer registry watching the
 // guest's DrawMetatileAt(mapLayout, offset, world_x, world_y): each call records
 // that the 2x2 tile block at `offset` is owned by world metatile (world_x,
 // world_y). A dump QUERIES this ring for the window of interest — it never arms

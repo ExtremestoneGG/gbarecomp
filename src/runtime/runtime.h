@@ -12,6 +12,24 @@
 
 namespace gbarecomp {
 
+// run_game() returns this only after the in-game "Restart to launcher" action
+// has persisted skip_launcher=0, flushed the ordinary battery save, closed its
+// host resources, and shut the runtime down. A process supervisor may then
+// start the executable again with --launcher. Do not call run_game() a second
+// time in the same process: generated/runtime globals are intentionally a
+// one-boot lifecycle.
+inline constexpr int kExitRestartLauncher = 42;
+inline constexpr int kExitRestartGame = 43;
+// Returned only after the live session was captured to
+// RunOptions::multi_instance_handoff_path and the battery save was flushed.
+// The game-owned supervisor may relaunch into its multi-instance compositor.
+inline constexpr int kExitStartMultitelas = 44;
+
+// Stable section vocabulary for game-owned runtime menu rows. No empty Mods
+// section or pretend toggle is emitted by the engine; a future mod runtime can
+// append real descriptors through RunOptions::ui_extra_items using this name.
+inline constexpr char kRuntimeUiModsSection[] = "Mods";
+
 // Per-game built-in defaults baked into a game runner at compile time.
 // Lets a standalone release .exe (e.g. MinishCapRecomp.exe) ship
 // without a sibling game.toml — the runtime falls back to these
@@ -25,6 +43,18 @@ struct RunOptions {
     const char*   builtin_game_name = nullptr;
     const char*   builtin_rom_sha1  = nullptr;
     std::uint32_t builtin_rom_crc32 = 0;
+
+    // Optional, game-audited address of the cartridge's primary PRNG state.
+    // This is deliberately a single narrow address rather than a generic
+    // debug memory-write facility. The multi-instance supervisor uses it to
+    // give every worker an independent run after a state restore/reset.
+    // Zero leaves the capability unavailable for games/ROM revisions whose
+    // RNG layout has not been verified.
+    std::uint32_t multi_instance_rng_address = 0;
+    // Optional exact-state handoff used by an in-game "Start Multitelas"
+    // action. Null hides the row. The runtime writes a GBAS snapshot here at a
+    // clean frame boundary and returns kExitStartMultitelas only on success.
+    const char* multi_instance_handoff_path = nullptr;
 
     // Non-null opts this game into the data-only .gbamod package catalog.
     // Packages target this stable ID plus builtin_rom_sha1 and may activate
@@ -88,7 +118,9 @@ struct RunOptions {
     // ui_extra_items points at an array of recomp-ui `RecompRuntimeUiItem`,
     // deliberately typed as void* so runtime.h stays parseable (and RunOptions
     // stays one layout) in builds compiled without the runtime-UI headers. The
-    // array and every string it references must outlive run_game().
+    // array and every string it references must outlive run_game(). A future
+    // mod settings provider should use kRuntimeUiModsSection; the engine does
+    // not manufacture rows for capabilities it cannot actually control.
     //
     // Keys the engine does not recognize fall through to these callbacks, which
     // return non-zero when they handled the key. Called on the main loop's
@@ -109,10 +141,20 @@ struct RunOptions {
     int (*ui_get_text)(const char* key, char* buf, std::size_t buf_len) = nullptr;
     int (*ui_set_text)(const char* key, const char* value) = nullptr;
 
-    // ---- pre-boot launcher identity (launcher_seam.h, RECOMP_LAUNCHER builds) --
-    // Consumed by the recomp-ui launcher seam a game's main() runs BEFORE
-    // run_game(); the runtime itself never reads these. All optional.
+    // ---- launcher / runtime-menu identity -------------------------------------
+    // Most fields are consumed by the recomp-ui launcher seam a game's main()
+    // runs BEFORE run_game(). launcher_theme is deliberately shared with the
+    // in-game settings menu so both surfaces keep one game-specific identity.
+    // All optional.
     const char* launcher_region = nullptr;      // display region, e.g. "USA"
+    const char* launcher_theme = "gba";         // recomp-ui built-in theme name
+    // A game-first shell may carry its custom frame into the live game instead
+    // of falling back to the operating system's bright title bar.  Initial
+    // dimensions are client-window pixels and are clamped to the usable
+    // display; zero retains the traditional base-size * integer-scale window.
+    bool launcher_custom_game_window = false;
+    std::uint16_t launcher_game_window_width = 0;
+    std::uint16_t launcher_game_window_height = 0;
     // The game's default game.toml path (GBARECOMP_DEFAULT_GAME_CONFIG). The
     // seam reads its [rom].path / [bios].path to PREFILL the launcher when no
     // rom.cfg / bios.cfg sidecar exists yet, so a first run isn't blank.

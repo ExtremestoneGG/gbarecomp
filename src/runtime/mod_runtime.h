@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -37,6 +38,14 @@ typedef void (*GBAModActivationCallback)(void);
 int gba_mod_register_activation_plugin(const char* id,
                                        GBAModActivationCallback callback);
 int gba_mod_register_reset_callback(GBAModActivationCallback callback);
+
+// Resolve a data asset owned by the package currently activating a trusted
+// plugin. Valid only synchronously inside that activation callback. The
+// package loader remains data-only; this gives statically linked code a safe
+// path to versioned assets without depending on the process working directory.
+int gba_mod_resolve_activation_asset(const char* relative_path,
+                                     char* output_path,
+                                     size_t output_path_size);
 
 // Trusted presentation plugins may request the engine's adaptive view. The
 // game's RunOptions capability gate remains authoritative.

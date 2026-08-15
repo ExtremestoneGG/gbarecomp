@@ -44,7 +44,9 @@ public:
     bool open(int scale = 3, int base_w = 240, int base_h = 160,
               const char* title = "gbarecomp", const char* screen = nullptr,
               bool linear_filter = false, bool sharp_filter = false,
-              bool resize_driven_view = false);
+              bool resize_driven_view = false,
+              bool custom_game_shell = false,
+              int initial_window_w = 0, int initial_window_h = 0);
     void close();
     bool is_open() const { return open_; }
 
@@ -57,16 +59,41 @@ public:
 
     // Load player keybinds + system hotkeys from `dir` (the exe directory):
     //   * keybinds.ini — recomp-ui's generic keybinds format ([player1],
-    //     SDL scancode names). Absent file => the built-in defaults below,
-    //     which MATCH recomp-ui's defaults so the launcher rebind page and
-    //     the game always agree: A=X B=Z L=C R=V Start=Return Select=RShift
-    //     + arrow keys.
+    //     SDL scancode names) plus controller [gamepad1] fields
+    //     (`button:N`, `axis:N:+|-`, `none`). Absent file => matching
+    //     keyboard and standard SDL controller defaults.
     //   * config.ini [KeyMap] — hotkey bindings (SDL keycode names with
-    //     Ctrl+/Alt+/Shift+ prefixes): Fullscreen, Pause, Turbo,
-    //     WindowBigger, WindowSmaller, VolumeUp, VolumeDown, DisplayPerf.
+    //     Ctrl+/Alt+/Shift+ prefixes), [GamepadMap] bindings for the same
+    //     actions, and [Emulation] StateSlot (1..9) plus
+    //     FastForwardMultiplier (1..16 or Unlimited). QuickSave/QuickLoad are
+    //     bindable; legacy F2..F9 direct slots remain available.
     // Never called => built-in defaults for both. Safe to call when the
     // files don't exist.
-    void load_input_config(const char* dir);
+    void load_input_config(const char* dir,
+                           const char* config_filename = nullptr,
+                           const char* keybinds_filename = nullptr);
+
+    // Live/persistent Guide settings. Values are committed surgically to
+    // config.ini [Emulation] before the live value changes, so a failed write
+    // cannot leave the menu claiming a setting that will disappear at the
+    // next start. Fast-forward accepts 1..16 or 0 = Unlimited.
+    int  state_slot() const;
+    bool set_state_slot(int slot);
+    int  fast_forward_multiplier() const;
+    bool set_fast_forward_multiplier(int multiplier);
+
+    // Persist [Launcher] skip_launcher=0 without touching keybind, emulation,
+    // game, or future mod sections. The caller may then leave run_game through
+    // kExitRestartLauncher after the ordinary battery-save flush.
+    bool request_launcher_on_next_start();
+
+    // Select the preferred SDL game controller by persistent joystick GUID and
+    // configure the left-stick engage deadzone (0..100 percent). Safe after
+    // open(); an absent/missing GUID falls back to the first mapped controller.
+    // Keyboard and controller remain additive. A preferred pad that reconnects
+    // later automatically replaces the temporary fallback.
+    void configure_gamepad(const char* preferred_guid,
+                           int deadzone_percent = 50);
 
     // Live window/audio controls (hotkey + launcher-driven). All no-ops when
     // the window isn't open or this build has no SDL2.
@@ -75,6 +102,9 @@ public:
     // Out-of-range values clamp to 0..2. fullscreen() reports the current mode.
     void set_fullscreen(int mode);
     int  fullscreen() const;
+    // Maximize a resizable host window to the monitor work area. Composite
+    // views opt in; ordinary single-screen windows retain their saved scale.
+    void maximize();
     void adjust_scale(int delta);       // integer window scale, clamped 1..8
     void set_volume(int pct);           // 0..100, applied to pushed samples
     int  volume() const;
@@ -91,6 +121,9 @@ public:
 #endif
     void set_fps_readout(bool on);      // presents-per-second in the title bar
     bool fps_readout() const;
+    // Drop presentation vsync while fast-forward is held; FramePacer remains
+    // the clock for finite multipliers. Releasing restores launch-time vsync.
+    void set_fast_forward_active(bool active);
 
     // Upload one base_w x base_h RGB888 frame (the dimensions passed to open())
     // and present.
@@ -123,21 +156,29 @@ public:
         bool     solar_dimmer = false;
         bool     solar_live = false;
         // Level-triggered: true while the fast-forward (Turbo) binding is
-        // held (default Tab). Uncaps the frame limiter for as long as it's
-        // down.
+        // held (default Tab). `fast_forward_multiplier` is 2..16 for paced
+        // acceleration, 1 for an explicitly native-speed binding, or 0 for
+        // Unlimited. Releasing always restores the caller to native speed.
         bool     fast_forward = false;
+        int      fast_forward_multiplier = 4;
         // Edge-triggered system hotkeys (config.ini [KeyMap] bindings; see
         // load_input_config). The caller owns the semantics: fullscreen and
         // window scale route back into this window, pause gates stepping in
         // the run loop, volume adjusts pushed-sample gain, FPS toggles the
         // title-bar readout.
         bool     toggle_fullscreen = false;
+        bool     reset_console = false;
+        bool     add_screen = false;
+        bool     remove_screen = false;
         bool     toggle_pause = false;
         bool     window_bigger = false;
         bool     window_smaller = false;
         bool     volume_up = false;
         bool     volume_down = false;
         bool     toggle_fps = false;
+        bool     mouse_left_pressed = false;
+        int      mouse_x = 0;
+        int      mouse_y = 0;
         // Horizontal mouse velocity while the left button is held. The runtime
         // maps this host-neutral delta onto cartridge gyroscope sample units.
         int      gyro_delta_x = 0;

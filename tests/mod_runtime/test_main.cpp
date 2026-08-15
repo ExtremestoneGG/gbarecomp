@@ -13,6 +13,7 @@ namespace fs = std::filesystem;
 namespace {
 
 bool g_active = false;
+bool g_asset_resolved = false;
 
 int fail(const std::string& message) {
     std::cerr << "FAIL: " << message << "\n";
@@ -26,6 +27,11 @@ void reset_view() {
 
 void activate_view() {
     g_active = true;
+    char path[1024]{};
+    g_asset_resolved =
+        gba_mod_resolve_activation_asset("assets/example.dat", path,
+                                         sizeof(path)) != 0 &&
+        fs::is_regular_file(path);
     (void)gba_mod_set_adaptive_view_enabled(1);
 }
 
@@ -83,6 +89,16 @@ int main() {
         "id = \"test.adaptive-view\"\n";
     if (!write_text(package / "manifest.toml", manifest))
         return fail("could not write manifest");
+    fs::create_directories(package / "assets", ec);
+    if (ec || !write_text(package / "assets" / "example.dat", "asset"))
+        return fail("could not write package asset");
+
+    char outside_activation[32]{};
+    if (gba_mod_resolve_activation_asset("assets/example.dat",
+                                         outside_activation,
+                                         sizeof(outside_activation))) {
+        return fail("asset resolution escaped its activation callback");
+    }
 
     if (!gba_mod_register_reset_callback(reset_view) ||
         !gba_mod_register_activation_plugin(
@@ -111,7 +127,7 @@ int main() {
         return fail("enabled plan failed: " + error);
     }
     gbarecomp::mod_runtime_activate_plugins();
-    if (!g_active || !gba_mod_adaptive_view_enabled())
+    if (!g_active || !g_asset_resolved || !gba_mod_adaptive_view_enabled())
         return fail("enabled plugin did not activate");
 
     if (!write_state(false) ||

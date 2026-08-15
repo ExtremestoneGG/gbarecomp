@@ -30,13 +30,16 @@
 // --dump-bmp/--dump-png, --load-state, --help, an explicit --rom, or
 // GBARECOMP_NO_LAUNCHER=1. `--launcher` forces it past a persisted
 // skip_launcher=1; `--no-launcher` skips for one run. Both are seam-only
-// flags, stripped before run_game() parses the args.
+// flags, stripped before run_game() parses the args. A config with no
+// skip_launcher key is first-run state: the launcher opens once with the
+// checkbox enabled, and only the committed value controls later starts.
 
 #pragma once
 
 #if defined(RECOMP_LAUNCHER)
 
 #include "runtime.h"
+#include "host_config.h"
 #include "../gba/gba_bios.h"
 #if defined(GBARECOMP_ENABLE_MODS)
 #include "mod_runtime.h"
@@ -324,11 +327,14 @@ struct SeamConfig {
     int  affine_filter = -1;
     int  screen_kind = 0;      // kScreenTokens index
     int  volume = 100;
-    int  skip_launcher = 0;
+    int  skip_launcher = 1;   // first-run checkbox default
+    bool skip_launcher_present = false;
     int  widescreen = 0;       // legacy fixed-width toggle
     int  aspect_index = 0;     // games with a launcher_aspect vocabulary only
     int  adaptive_view = 0;    // live drawable aspect; fixed aspect is retained
     float gyro_sensitivity = 0.25f;
+    int  controller_deadzone_pct = 50;
+    std::string controller_guid;
 };
 
 inline void seam_config_load(const std::string& path, SeamConfig* c) {
@@ -364,12 +370,18 @@ inline void seam_config_load(const std::string& path, SeamConfig* c) {
         else if (key == "affine_filter") c->affine_filter = std::atoi(val.c_str());
         else if (key == "screen")        c->screen_kind = screen_token_to_index(val);
         else if (key == "volume")        c->volume = std::atoi(val.c_str());
-        else if (key == "skip_launcher") c->skip_launcher = std::atoi(val.c_str());
+        else if (key == "skip_launcher") {
+            c->skip_launcher = std::atoi(val.c_str());
+            c->skip_launcher_present = true;
+        }
         else if (key == "widescreen")    c->widescreen = std::atoi(val.c_str());
         else if (key == "aspect_index")  c->aspect_index = std::atoi(val.c_str());
         else if (key == "adaptive_view") c->adaptive_view = std::atoi(val.c_str());
         else if (key == "gyro_sensitivity")
             c->gyro_sensitivity = std::strtof(val.c_str(), nullptr);
+        else if (key == "controller_deadzone_pct")
+            c->controller_deadzone_pct = std::atoi(val.c_str());
+        else if (key == "controller_guid") c->controller_guid = val;
     }
     if (c->scale < 1) c->scale = 1;
     if (c->scale > 8) c->scale = 8;
@@ -381,6 +393,8 @@ inline void seam_config_load(const std::string& path, SeamConfig* c) {
     if (c->fullscreen < 0 || c->fullscreen > 2) c->fullscreen = 0;
     if (c->gyro_sensitivity < 0.25f) c->gyro_sensitivity = 0.25f;
     if (c->gyro_sensitivity > 4.00f) c->gyro_sensitivity = 4.00f;
+    c->controller_deadzone_pct =
+        std::clamp(c->controller_deadzone_pct, 0, 100);
 }
 
 // Rewrite ONLY the [Launcher] section of config.ini, preserving every other
@@ -425,6 +439,8 @@ inline void seam_config_save(const std::string& path, const SeamConfig& c) {
     f << "aspect_index = " << c.aspect_index << "\n";
     f << "adaptive_view = " << c.adaptive_view << "\n";
     f << "gyro_sensitivity = " << c.gyro_sensitivity << "\n";
+    f << "controller_deadzone_pct = " << c.controller_deadzone_pct << "\n";
+    f << "controller_guid = " << c.controller_guid << "\n";
 }
 
 // ---- config.ini [Solar] ------------------------------------------------------
@@ -554,6 +570,12 @@ inline void seam_append_setting_args(std::vector<std::string>& args,
         args.push_back("--gyro-sensitivity");
         args.push_back(std::to_string(c.gyro_sensitivity));
     }
+    args.push_back("--controller-deadzone");
+    args.push_back(std::to_string(c.controller_deadzone_pct));
+    if (!c.controller_guid.empty()) {
+        args.push_back("--controller-guid");
+        args.push_back(c.controller_guid);
+    }
     const bool adaptive_view =
         c.adaptive_view && opts.launcher_expose_adaptive_view &&
         opts.resize_driven_view && opts.max_resize_view_width > 240;
@@ -660,7 +682,9 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
         cfg.affine_filter = opts.launcher_default_affine_filter ? 1 : 0;
     SeamSolar solar;
     if (opts.has_solar_sensor) seam_solar_load(config_path, &solar);
-    if (cfg.skip_launcher && !force_launcher) {
+    if (gbarecomp::launcher_should_skip(cfg.skip_launcher_present,
+                                       cfg.skip_launcher != 0,
+                                       force_launcher)) {
         // Boot straight in, but still honor the persisted settings.
         seam_append_setting_args(args, cfg, opts);
         return 0;
@@ -732,7 +756,13 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
     ls.enable_audio  = 1;
     ls.audio_freq    = 32768;             // GBA mixer base rate (display only)
     ls.volume        = cfg.volume;
-    ls.player_src[0] = 1;                 // keyboard (gbarecomp host input)
+    ls.deadzone[0] = cfg.controller_deadzone_pct;
+    ls.player_src[0] = cfg.controller_guid.empty() ? 1 : 2;
+#if defined(RECOMP_LAUNCHER_HAS_PLAYER_GAMEPAD_GUID)
+    std::snprintf(ls.player_gamepad_guid[0],
+                  sizeof(ls.player_gamepad_guid[0]), "%s",
+                  cfg.controller_guid.c_str());
+#endif
     ls.skip_launcher = cfg.skip_launcher;
     bool solar_in_launcher = false;
     if (opts.has_solar_sensor) solar_in_launcher = push_solar_settings(ls, solar);
@@ -746,6 +776,8 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
     RecompLauncherCGameInfo gi;
     std::memset(&gi, 0, sizeof(gi));
     launcher_profile_apply("gba", &gi);   // GBA identity + capability defaults
+    if (opts.launcher_theme && opts.launcher_theme[0])
+        gi.theme = opts.launcher_theme;
     gi.name = opts.builtin_game_name ? opts.builtin_game_name : "GBA cartridge";
     gi.region = opts.launcher_region;
     // SHA-1 is gbarecomp's real ROM identity gate — hand the launcher the
@@ -830,6 +862,17 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
         std::clamp(gbarecomp_seam::get_gyro_sensitivity(
                        ls, cfg.gyro_sensitivity),
                    0.25f, 4.00f);
+    cfg.controller_deadzone_pct = std::clamp(ls.deadzone[0], 0, 100);
+    if (ls.player_src[0] == 2) {
+#if defined(RECOMP_LAUNCHER_HAS_PLAYER_GAMEPAD_GUID)
+        const char* guid = ls.player_gamepad_guid[0];
+        const char* guid_end =
+            std::find(guid, guid + sizeof(ls.player_gamepad_guid[0]), '\0');
+        cfg.controller_guid.assign(guid, guid_end);
+#endif
+    } else {
+        cfg.controller_guid.clear();
+    }
     seam_config_save(config_path, cfg);
     // Only rewrite [Solar] when this recomp-ui pin actually surfaced the panel;
     // otherwise the values never round-tripped through it and writing them back

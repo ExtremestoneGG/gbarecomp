@@ -621,6 +621,32 @@ void dispatch(const TcpDebugServer::Context& ctx, std::string_view req,
         out = "{\"ok\":true,\"who\":\"gbarecomp_native\"}";
         return;
     }
+    if (contains("\"set_run_seed\"")) {
+        if (!ctx.run_seed_set || !ctx.run_seed_get) {
+            emit_error(out, "run seed capability unavailable");
+            return;
+        }
+        uint64_t value = 0;
+        if (!extract_uint(req, "\"value\"", value) ||
+            value > 0xFFFFFFFFull) {
+            emit_error(out, "invalid run seed");
+            return;
+        }
+        if (!ctx.run_seed_set(static_cast<std::uint32_t>(value))) {
+            emit_error(out, "run seed rejected");
+            return;
+        }
+        emit_ok_int(out, "seed", ctx.run_seed_get());
+        return;
+    }
+    if (contains("\"run_seed\"")) {
+        if (!ctx.run_seed_get) {
+            emit_error(out, "run seed capability unavailable");
+            return;
+        }
+        emit_ok_int(out, "seed", ctx.run_seed_get());
+        return;
+    }
     // Batched deterministic frame stepping. This mirrors the independent
     // emulator-oracle control surface: KEYINPUT is written once, then held
     // while real guest code and devices advance for N VBlank intervals.
@@ -650,10 +676,15 @@ void dispatch(const TcpDebugServer::Context& ctx, std::string_view req,
                 static_cast<uint16_t>(keyinput & 0x03FFu));
         }
         uint64_t completed = 0;
-        for (; completed < count; ++completed) {
-            if (!ctx.step()) {
-                step_failed = true;
-                break;
+        if (ctx.run_frames) {
+            completed = ctx.run_frames(count);
+            if (completed != count) step_failed = true;
+        } else {
+            for (; completed < count; ++completed) {
+                if (!ctx.step()) {
+                    step_failed = true;
+                    break;
+                }
             }
         }
         char buf[160];
